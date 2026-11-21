@@ -28,3 +28,5 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+- Voxel game: rules/settings in src/game/settings.ts (zustand), scene in src/game/World.tsx with one useFrame stepper reading useGame.getState(); every panel control must change a real render value (no fake toggles).

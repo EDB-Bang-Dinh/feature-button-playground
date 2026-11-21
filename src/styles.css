@@ -153,3 +153,20 @@
     color: var(--color-foreground);
   }
 }
+
+:root {
+  --background: oklch(0.16 0.02 150); --foreground: oklch(0.94 0.02 120);
+  --card: oklch(0.2 0.02 150 / 85%); --primary: oklch(0.82 0.17 125); --primary-foreground: oklch(0.18 0.03 140);
+  --muted: oklch(0.28 0.02 150); --muted-foreground: oklch(0.7 0.03 130);
+  --border: oklch(0.4 0.03 140 / 60%); --input: oklch(0.35 0.03 140); --ring: oklch(0.82 0.17 125);
+  --secondary: oklch(0.28 0.02 150); --secondary-foreground: oklch(0.94 0.02 120);
+}
+@theme inline { --font-display: "Press Start 2P", monospace; --font-sans: "Space Grotesk", sans-serif; }
+body { font-family: var(--font-sans); }
+@layer components {
+  .panel { background: var(--card); border: 2px solid var(--border); border-radius: 6px; backdrop-filter: blur(10px); box-shadow: 0 10px 40px oklch(0 0 0 / 50%); }
+  .panel-chip { background: var(--card); color: var(--primary); border: 2px solid var(--border); border-radius: 6px; padding: 6px 12px; font-size: 13px; backdrop-filter: blur(10px); }
+  .panel-tab { background: var(--muted); color: var(--muted-foreground); border-radius: 4px; padding: 4px 8px; font-size: 12px; }
+  .panel-tab-on { background: var(--primary); color: var(--primary-foreground); }
+  .panel-input { background: var(--muted); color: var(--foreground); border: 1px solid var(--border); border-radius: 4px; padding: 6px; font-size: 13px; }
+}

@@ -1,0 +1,122 @@
+import { create } from "zustand";
+
+export type Weather = "clear" | "rain" | "storm" | "snow";
+export type Settings = {
+  time: number; daySpeed: number; sunIntensity: number; moonIntensity: number; ambient: number; scattering: number; mie: number; exposure: number;
+  shadows: boolean; shadowRes: number; shadowDistance: number; shadowSoftness: number;
+  water: boolean; waveIntensity: number; waterOpacity: number; waterColor: string; reflection: number; rainRipples: boolean;
+  fog: boolean; fogDensity: number; clouds: boolean; cloudDensity: number; cloudSpeed: number; cloudHeight: number; cloudBrightness: number; stars: boolean;
+  weather: Weather; particleDensity: number; lightning: boolean;
+  grassAnim: boolean; windStrength: number; leafAnim: boolean; fireflies: boolean; torches: boolean; torchFlicker: number;
+  bloom: boolean; bloomIntensity: number; ao: boolean; aoIntensity: number; dof: boolean; dofFocus: number; godrays: boolean;
+  chroma: boolean; chromaAmount: number; vignette: boolean; vignetteAmount: number; grain: boolean; grainAmount: number;
+  tonemap: boolean; contrast: number; saturation: number; hue: number; dpr: number;
+};
+
+export const DEFAULTS: Settings = {
+  time: 9, daySpeed: 0, sunIntensity: 2.6, moonIntensity: 0.35, ambient: 0.5, scattering: 1.2, mie: 0.005, exposure: 1,
+  shadows: true, shadowRes: 2048, shadowDistance: 45, shadowSoftness: 3,
+  water: true, waveIntensity: 1, waterOpacity: 0.75, waterColor: "#2a8fb0", reflection: 1, rainRipples: true,
+  fog: true, fogDensity: 0.006, clouds: true, cloudDensity: 0.5, cloudSpeed: 1, cloudHeight: 40, cloudBrightness: 1, stars: true,
+  weather: "clear", particleDensity: 0.6, lightning: true,
+  grassAnim: true, windStrength: 0.6, leafAnim: true, fireflies: true, torches: true, torchFlicker: 0.5,
+  bloom: true, bloomIntensity: 0.8, ao: true, aoIntensity: 2, dof: false, dofFocus: 0.02, godrays: true,
+  chroma: false, chromaAmount: 0.0015, vignette: true, vignetteAmount: 0.45, grain: false, grainAmount: 0.15,
+  tonemap: true, contrast: 0.08, saturation: 0.15, hue: 0, dpr: 1.25,
+};
+
+export const PRESETS: Record<string, Partial<Settings>> = {
+  "Performance": { shadows: false, ao: false, bloom: false, dof: false, godrays: false, clouds: false, particleDensity: 0.25, dpr: 0.75, grain: false, chroma: false },
+  "Balanced": { shadows: true, shadowRes: 1024, ao: false, bloom: true, dof: false, godrays: false, clouds: true, dpr: 1 },
+  "High Quality": { shadows: true, shadowRes: 2048, ao: true, bloom: true, godrays: true, clouds: true, dpr: 1.25 },
+  "Ultra Realistic": { shadows: true, shadowRes: 4096, shadowSoftness: 4, ao: true, aoIntensity: 3, bloom: true, godrays: true, dpr: 1.5, saturation: 0.1, contrast: 0.1 },
+  "Cinematic": { dof: true, dofFocus: 0.02, grain: true, vignette: true, vignetteAmount: 0.7, chroma: true, time: 17.6, contrast: 0.15, saturation: 0.05 },
+  "Fantasy": { hue: 0.35, saturation: 0.5, bloom: true, bloomIntensity: 2, fireflies: true, time: 19, godrays: true },
+  "Vibrant": { saturation: 0.45, contrast: 0.12, time: 11, weather: "clear", bloomIntensity: 1 },
+  "Natural": { saturation: 0, contrast: 0, hue: 0, grain: false, chroma: false, dof: false, time: 10, weather: "clear" },
+  "Horror": { time: 21.5, weather: "storm", fogDensity: 0.05, saturation: -0.65, contrast: 0.25, vignetteAmount: 0.9, grain: true, grainAmount: 0.35, torches: true },
+  "Realistic Night": { time: 23, weather: "clear", stars: true, torches: true, fireflies: true, moonIntensity: 0.5, bloom: true },
+};
+
+type Store = Settings & { set: (p: Partial<Settings>) => void; preset: (n: string) => void };
+export const useGame = create<Store>((set) => ({
+  ...DEFAULTS,
+  set: (p) => set(p),
+  preset: (n) => set({ ...DEFAULTS, ...PRESETS[n] }),
+}));
+
+export type Ctl =
+  | { k: keyof Settings; label: string; t: "bool" }
+  | { k: keyof Settings; label: string; t: "num"; min: number; max: number; step: number }
+  | { k: keyof Settings; label: string; t: "color" }
+  | { k: keyof Settings; label: string; t: "select"; opts: string[] };
+
+export const GROUPS: { name: string; ctl: Ctl[] }[] = [
+  { name: "Ánh sáng", ctl: [
+    { k: "time", label: "Giờ trong ngày", t: "num", min: 0, max: 24, step: 0.1 },
+    { k: "daySpeed", label: "Tốc độ trôi thời gian", t: "num", min: 0, max: 2, step: 0.05 },
+    { k: "sunIntensity", label: "Cường độ mặt trời", t: "num", min: 0, max: 6, step: 0.1 },
+    { k: "moonIntensity", label: "Cường độ mặt trăng", t: "num", min: 0, max: 2, step: 0.05 },
+    { k: "ambient", label: "Ánh sáng môi trường", t: "num", min: 0, max: 2, step: 0.05 },
+    { k: "scattering", label: "Tán xạ Rayleigh", t: "num", min: 0, max: 4, step: 0.1 },
+    { k: "mie", label: "Tán xạ Mie", t: "num", min: 0, max: 0.05, step: 0.001 },
+    { k: "exposure", label: "Phơi sáng", t: "num", min: 0.2, max: 3, step: 0.05 },
+  ]},
+  { name: "Bóng đổ", ctl: [
+    { k: "shadows", label: "Bật bóng đổ", t: "bool" },
+    { k: "shadowRes", label: "Độ phân giải bóng", t: "num", min: 512, max: 4096, step: 512 },
+    { k: "shadowDistance", label: "Khoảng cách bóng", t: "num", min: 15, max: 80, step: 1 },
+    { k: "shadowSoftness", label: "Độ mềm bóng (PCF)", t: "num", min: 0, max: 8, step: 0.5 },
+  ]},
+  { name: "Nước", ctl: [
+    { k: "water", label: "Bật nước", t: "bool" },
+    { k: "waveIntensity", label: "Độ mạnh sóng", t: "num", min: 0, max: 3, step: 0.05 },
+    { k: "waterOpacity", label: "Độ đục nước", t: "num", min: 0.1, max: 1, step: 0.05 },
+    { k: "reflection", label: "Độ phản chiếu", t: "num", min: 0, max: 2, step: 0.05 },
+    { k: "waterColor", label: "Màu nước", t: "color" },
+    { k: "rainRipples", label: "Gợn sóng mưa", t: "bool" },
+  ]},
+  { name: "Bầu trời", ctl: [
+    { k: "fog", label: "Sương mù", t: "bool" },
+    { k: "fogDensity", label: "Mật độ sương", t: "num", min: 0, max: 0.08, step: 0.001 },
+    { k: "clouds", label: "Mây", t: "bool" },
+    { k: "cloudDensity", label: "Mật độ mây", t: "num", min: 0, max: 1, step: 0.01 },
+    { k: "cloudSpeed", label: "Tốc độ mây", t: "num", min: 0, max: 5, step: 0.1 },
+    { k: "cloudHeight", label: "Độ cao mây", t: "num", min: 20, max: 90, step: 1 },
+    { k: "cloudBrightness", label: "Độ sáng mây", t: "num", min: 0.2, max: 2, step: 0.05 },
+    { k: "stars", label: "Bầu trời sao", t: "bool" },
+  ]},
+  { name: "Thời tiết", ctl: [
+    { k: "weather", label: "Thời tiết", t: "select", opts: ["clear", "rain", "storm", "snow"] },
+    { k: "particleDensity", label: "Mật độ hạt", t: "num", min: 0, max: 1, step: 0.05 },
+    { k: "lightning", label: "Sấm sét (khi bão)", t: "bool" },
+  ]},
+  { name: "Thiên nhiên", ctl: [
+    { k: "grassAnim", label: "Cỏ chuyển động", t: "bool" },
+    { k: "leafAnim", label: "Lá cây đung đưa", t: "bool" },
+    { k: "windStrength", label: "Sức gió", t: "num", min: 0, max: 2, step: 0.05 },
+    { k: "fireflies", label: "Đom đóm", t: "bool" },
+    { k: "torches", label: "Đuốc", t: "bool" },
+    { k: "torchFlicker", label: "Độ chập chờn đuốc", t: "num", min: 0, max: 1, step: 0.05 },
+  ]},
+  { name: "Hậu kỳ", ctl: [
+    { k: "bloom", label: "Bloom", t: "bool" },
+    { k: "bloomIntensity", label: "Cường độ bloom", t: "num", min: 0, max: 4, step: 0.05 },
+    { k: "ao", label: "Ambient Occlusion", t: "bool" },
+    { k: "aoIntensity", label: "Cường độ AO", t: "num", min: 0, max: 6, step: 0.1 },
+    { k: "godrays", label: "God Rays", t: "bool" },
+    { k: "dof", label: "Depth of Field", t: "bool" },
+    { k: "dofFocus", label: "Tiêu cự", t: "num", min: 0, max: 0.1, step: 0.001 },
+    { k: "chroma", label: "Chromatic Aberration", t: "bool" },
+    { k: "chromaAmount", label: "Độ lệch màu", t: "num", min: 0, max: 0.01, step: 0.0005 },
+    { k: "vignette", label: "Vignette", t: "bool" },
+    { k: "vignetteAmount", label: "Độ tối viền", t: "num", min: 0, max: 1, step: 0.05 },
+    { k: "grain", label: "Film Grain", t: "bool" },
+    { k: "grainAmount", label: "Độ hạt", t: "num", min: 0, max: 0.6, step: 0.01 },
+    { k: "tonemap", label: "Filmic Tonemapping", t: "bool" },
+    { k: "contrast", label: "Tương phản", t: "num", min: -0.5, max: 0.5, step: 0.01 },
+    { k: "saturation", label: "Bão hòa màu", t: "num", min: -1, max: 1, step: 0.01 },
+    { k: "hue", label: "Sắc độ", t: "num", min: -3.14, max: 3.14, step: 0.01 },
+    { k: "dpr", label: "Độ phân giải render", t: "num", min: 0.5, max: 2, step: 0.25 },
+  ]},
+];
