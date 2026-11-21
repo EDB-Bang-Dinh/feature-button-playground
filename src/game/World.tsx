@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
-import { OrbitControls, Sky, Stars } from "@react-three/drei";
+import { MeshReflectorMaterial, PointerLockControls, Sky, Stars } from "@react-three/drei";
 import { EffectComposer, Bloom, N8AO, DepthOfField, GodRays, ChromaticAberration, Vignette, Noise, ToneMapping, HueSaturation, BrightnessContrast } from "@react-three/postprocessing";
 import { BlendFunction, ToneMappingMode } from "postprocessing";
 import * as THREE from "three";
@@ -17,7 +17,7 @@ function noiseTex() {
   const t = new THREE.CanvasTexture(c); t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestFilter; t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 
-function sway(mat: THREE.MeshLambertMaterial, u: { uTime: { value: number }; uWind: { value: number } }) {
+function sway(mat: THREE.MeshStandardMaterial, u: { uTime: { value: number }; uWind: { value: number } }) {
   mat.onBeforeCompile = (s) => {
     s.uniforms["uTime"] = u.uTime; s.uniforms["uWind"] = u.uWind;
     s.vertexShader = "uniform float uTime; uniform float uWind;\n" + s.vertexShader.replace("#include <begin_vertex>", `#include <begin_vertex>
@@ -61,8 +61,8 @@ function Terrain() {
   const boxGeo = useMemo(() => new THREE.BoxGeometry(), []);
   const ref = useRef<THREE.InstancedMesh>(null);
   const tRef = useRef<THREE.InstancedMesh>(null), lRef = useRef<THREE.InstancedMesh>(null), gRef = useRef<THREE.InstancedMesh>(null);
-  const leafMat = useMemo(() => sway(new THREE.MeshLambertMaterial({ color: "#3f8a2c", map: tex }), U.leaf), [tex]);
-  const grassMat = useMemo(() => sway(new THREE.MeshLambertMaterial({ color: "#6cbf3f" }), U.grass), []);
+  const leafMat = useMemo(() => sway(new THREE.MeshStandardMaterial({ color: "#3f8a2c", map: tex, roughness: 0.92 }), U.leaf), [tex]);
+  const grassMat = useMemo(() => sway(new THREE.MeshStandardMaterial({ color: "#6cbf3f", roughness: 0.95 }), U.grass), []);
   useEffect(() => {
     const m = new THREE.Matrix4();
     blocks.forEach(([x, y, z, c], i) => { m.makeTranslation(x, y, z); ref.current!.setMatrixAt(i, m); ref.current!.setColorAt(i, c); });
@@ -83,10 +83,10 @@ function Terrain() {
   return (
     <group>
       <instancedMesh ref={ref} args={[undefined, undefined, blocks.length]} frustumCulled={false} castShadow receiveShadow>
-        <boxGeometry /><meshLambertMaterial map={tex} />
+        <boxGeometry /><meshStandardMaterial map={tex} roughness={0.94} />
       </instancedMesh>
       <instancedMesh ref={tRef} args={[undefined, undefined, trunks.length]} frustumCulled={false} castShadow receiveShadow>
-        <boxGeometry /><meshLambertMaterial color="#5b3d22" map={tex} />
+        <boxGeometry /><meshStandardMaterial color="#5b3d22" map={tex} roughness={0.9} />
       </instancedMesh>
       <instancedMesh ref={lRef} args={[boxGeo, leafMat, leaves.length]} frustumCulled={false} castShadow receiveShadow />
       <instancedMesh ref={gRef} args={[crossGeo, grassMat, grass.length]} frustumCulled={false} receiveShadow />
@@ -94,20 +94,7 @@ function Terrain() {
   );
 }
 
-const waterVert = `uniform float uTime, uWave, uWind; varying vec3 vW; varying vec3 vN;
-void main(){ vec4 w = modelMatrix * vec4(position,1.0); float a = uWave * (0.5 + uWind);
- float f1 = w.x*0.4 + uTime*1.2, f2 = w.z*0.55 + uTime*0.9, f3 = (w.x+w.z)*0.9 + uTime*2.0;
- w.y += a*(0.25*sin(f1) + 0.2*sin(f2) + 0.08*sin(f3));
- float dx = a*(0.1*cos(f1) + 0.072*cos(f3)), dz = a*(0.11*cos(f2) + 0.072*cos(f3));
- vW = w.xyz; vN = normalize(vec3(-dx, 1.0, -dz)); gl_Position = projectionMatrix * viewMatrix * w; }`;
-const waterFrag = `uniform vec3 uColor, uSky, uSunDir, uSunColor; uniform float uOpacity, uRefl, uTime, uRain; varying vec3 vW; varying vec3 vN;
-void main(){ vec3 n = vN;
- if (uRain > 0.0) { vec2 cell = floor(vW.xz*0.6); vec2 c = fract(vW.xz*0.6) - 0.5; float ph = fract(uTime*0.8 + fract(sin(dot(cell, vec2(12.9,78.2)))*437.5));
-  float r = length(c); float ring = sin((r - ph*0.5)*60.0) * smoothstep(0.5, 0.0, abs(r - ph*0.5)*6.0) * (1.0 - ph); n = normalize(n + vec3(c.x,0.0,c.y)*ring*uRain); }
- vec3 V = normalize(cameraPosition - vW); float fr = clamp(pow(1.0 - max(dot(n,V),0.0), 3.0)*uRefl + 0.03, 0.0, 1.0);
- vec3 H = normalize(uSunDir + V); float sp = pow(max(dot(n,H),0.0), 300.0) * uRefl * 4.0 * step(0.0, uSunDir.y);
- vec3 col = mix(uColor*(0.35 + 0.65*max(uSunDir.y,0.1)), uSky, fr) + uSunColor*sp;
- gl_FragColor = vec4(col, mix(uOpacity, 1.0, fr)); }`;
+
 
 const cloudFrag = `uniform float uTime, uDensity, uBright, uSpeed; uniform vec3 uSunCol, uShade; varying vec2 vUv;
 float h(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
@@ -132,6 +119,84 @@ const flyFrag = `uniform float uVis; varying float vB; void main(){ float a = sm
 
 const TORCHES: [number, number][] = [[-4, 3], [6, -5], [-10, -8], [12, 9], [2, 14]];
 
+function FirstPersonMovement() {
+  const { camera } = useThree();
+  const keys = useRef(new Set<string>());
+  const velocityY = useRef(0);
+  const grounded = useRef(false);
+  const forward = useMemo(() => new THREE.Vector3(), []);
+  const right = useMemo(() => new THREE.Vector3(), []);
+  const movement = useMemo(() => new THREE.Vector3(), []);
+
+  useEffect(() => {
+    const down = (event: KeyboardEvent) => {
+      if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.code)) event.preventDefault();
+      keys.current.add(event.code);
+    };
+    const up = (event: KeyboardEvent) => keys.current.delete(event.code);
+    const blur = () => keys.current.clear();
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", blur);
+    };
+  }, []);
+
+  const collidesWithTree = (x: number, z: number, feet: number) => {
+    for (let tx = Math.floor(x) - 1; tx <= Math.floor(x) + 1; tx++) {
+      for (let tz = Math.floor(z) - 1; tz <= Math.floor(z) + 1; tz++) {
+        const ground = height(tx, tz);
+        if (hash(tx, tz) >= 0.025 || ground <= WATER + 1 || ground >= 10 || Math.abs(tx) >= 33 || Math.abs(tz) >= 33) continue;
+        const insideTree = Math.hypot(x - tx, z - tz) < 0.72;
+        const overlapsTree = feet < ground + 6.5 && feet + 1.7 > ground;
+        if (insideTree && overlapsTree) return true;
+      }
+    }
+    return false;
+  };
+
+  useFrame((_, delta) => {
+    if (!document.pointerLockElement) return;
+    const dt = Math.min(delta, 0.05);
+    const active = keys.current;
+    const forwardAmount = Number(active.has("KeyW") || active.has("ArrowUp")) - Number(active.has("KeyS") || active.has("ArrowDown"));
+    const sideAmount = Number(active.has("KeyD") || active.has("ArrowRight")) - Number(active.has("KeyA") || active.has("ArrowLeft"));
+    camera.getWorldDirection(forward).setY(0).normalize();
+    right.crossVectors(forward, camera.up).normalize();
+    movement.copy(forward).multiplyScalar(forwardAmount).addScaledVector(right, sideAmount);
+    if (movement.lengthSq() > 0) movement.normalize().multiplyScalar(dt * 5.5);
+
+    const feet = camera.position.y - 1.62;
+    const x = THREE.MathUtils.clamp(camera.position.x + movement.x, -34, 34);
+    const z = THREE.MathUtils.clamp(camera.position.z + movement.z, -34, 34);
+    const nextGround = height(Math.round(x), Math.round(z)) + 0.5;
+    const canStep = nextGround - feet <= 1.05;
+    if (canStep && !collidesWithTree(x, camera.position.z, feet)) camera.position.x = x;
+    if (canStep && !collidesWithTree(camera.position.x, z, feet)) camera.position.z = z;
+
+    const floor = height(Math.round(camera.position.x), Math.round(camera.position.z)) + 0.5;
+    if (grounded.current && active.has("Space")) {
+      velocityY.current = 8;
+      grounded.current = false;
+    }
+    velocityY.current -= 20 * dt;
+    const nextFeet = feet + velocityY.current * dt;
+    if (nextFeet <= floor) {
+      camera.position.y = floor + 1.62;
+      velocityY.current = 0;
+      grounded.current = true;
+    } else {
+      camera.position.y = nextFeet + 1.62;
+      grounded.current = false;
+    }
+  });
+
+  return <PointerLockControls />;
+}
+
 function skyColor(e: number, weather: string) {
   const night = new THREE.Color(0.02, 0.03, 0.07), dusk = new THREE.Color(0.95, 0.5, 0.3), day = new THREE.Color(0.55, 0.72, 0.95);
   const c = dusk.clone().lerp(day, THREE.MathUtils.smoothstep(e, 0, 0.4));
@@ -147,6 +212,7 @@ export function World() {
   const sun = useRef<THREE.DirectionalLight>(null), hemi = useRef<THREE.HemisphereLight>(null), flashL = useRef<THREE.PointLight>(null);
   const [sunMesh, setSunMesh] = useState<THREE.Mesh | null>(null);
   const torchLights = useRef<(THREE.PointLight | null)[]>([]);
+  const waterRef = useRef<THREE.Mesh>(null);
   const flash = useRef(0); const clock = useRef(0);
 
   const sunDir = useMemo(() => {
@@ -156,7 +222,6 @@ export function World() {
   const sky = useMemo(() => skyColor(sunDir.y, s.weather), [sunDir.y, s.weather]);
   const dim = s.weather === "storm" ? 0.2 : s.weather === "clear" ? 1 : 0.45;
 
-  const waterU = useMemo(() => ({ uTime: { value: 0 }, uWave: { value: 1 }, uWind: { value: 0.5 }, uColor: { value: new THREE.Color() }, uSky: { value: new THREE.Color() }, uSunDir: { value: new THREE.Vector3() }, uSunColor: { value: new THREE.Color(1, 0.9, 0.7) }, uOpacity: { value: 0.75 }, uRefl: { value: 1 }, uRain: { value: 0 } }), []);
   const cloudU = useMemo(() => ({ uTime: { value: 0 }, uDensity: { value: 0.5 }, uBright: { value: 1 }, uSpeed: { value: 1 }, uSunCol: { value: new THREE.Color() }, uShade: { value: new THREE.Color() } }), []);
   const partU = useMemo(() => ({ uTime: { value: 0 }, uSpeed: { value: 25 }, uSize: { value: 2 }, uSnow: { value: 0 }, uColor: { value: new THREE.Color() } }), []);
   const flyU = useMemo(() => ({ uTime: { value: 0 }, uVis: { value: 1 } }), []);
@@ -182,6 +247,23 @@ export function World() {
   useFrame((_, dRaw) => {
     const dt = Math.min(dRaw, 0.05); clock.current += dt; const t = clock.current; const g = useGame.getState();
     if (g.daySpeed > 0) g.set({ time: (g.time + dt * g.daySpeed) % 24 });
+    if (waterRef.current) {
+      const geometry = waterRef.current.geometry;
+      const position = geometry.attributes["position"] as THREE.BufferAttribute;
+      const baseline = geometry.userData["baseline"] as Float32Array | undefined;
+      if (!baseline) geometry.userData["baseline"] = Float32Array.from(position.array as ArrayLike<number>);
+      else {
+        for (let i = 0; i < position.count; i++) {
+          const x = baseline[i * 3]!;
+          const z = baseline[i * 3 + 1]!;
+          const phase = t * (1.1 + g.windStrength * 0.5);
+          const wave = g.waveIntensity * (0.045 * Math.sin(x * 0.42 + phase) + 0.035 * Math.sin(z * 0.55 - phase * 0.8) + 0.018 * Math.sin((x + z) * 0.82 + phase * 1.6));
+          position.setZ(i, baseline[i * 3 + 2]! - wave);
+        }
+        position.needsUpdate = true;
+        geometry.computeVertexNormals();
+      }
+    }
     const day = sunDir.y > 0; const lightDir = day ? sunDir : sunDir.clone().negate();
     if (sun.current) {
       sun.current.position.copy(lightDir).multiplyScalar(80); sun.current.target.position.set(0, 0, 0); sun.current.target.updateMatrixWorld();
@@ -198,9 +280,6 @@ export function World() {
     U.grass.uTime.value = U.leaf.uTime.value = t;
     const wind = g.windStrength * (g.weather === "storm" ? 2 : 1);
     U.grass.uWind.value = g.grassAnim ? wind : 0; U.leaf.uWind.value = g.leafAnim ? wind * 0.4 : 0;
-    waterU.uTime.value = t; waterU.uWave.value = g.waveIntensity * (g.weather === "storm" ? 1.8 : 1); waterU.uWind.value = wind;
-    waterU.uColor.value.set(g.waterColor); waterU.uSky.value.copy(sky); waterU.uSunDir.value.copy(sunDir); waterU.uOpacity.value = g.waterOpacity; waterU.uRefl.value = g.reflection;
-    waterU.uRain.value = g.rainRipples && (g.weather === "rain" || g.weather === "storm") ? 0.8 : 0;
     cloudU.uTime.value = t; cloudU.uSpeed.value = g.cloudSpeed * (1 + wind * 0.5); cloudU.uDensity.value = Math.min(1, g.cloudDensity + (g.weather === "clear" ? 0 : 0.35));
     cloudU.uBright.value = g.cloudBrightness * (0.15 + 0.85 * THREE.MathUtils.smoothstep(sunDir.y, -0.15, 0.2)) * (g.weather === "storm" ? 0.45 : 1) + flash.current;
     cloudU.uSunCol.value.set(1, 0.92 + 0.08 * Math.min(sunDir.y * 3, 1), 0.85 + 0.15 * Math.min(sunDir.y * 3, 1)); cloudU.uShade.value.copy(sky).multiplyScalar(0.7);
@@ -215,7 +294,7 @@ export function World() {
   const showGod = s.godrays && sunMesh && sunDir.y > 0.02;
   return (
     <>
-      <OrbitControls target={[0, 6, 0]} maxPolarAngle={Math.PI / 2.05} minDistance={8} maxDistance={90} enableDamping />
+      <FirstPersonMovement />
       {sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.85} turbidity={s.weather === "clear" ? 2.5 : 12} distance={4000} />}
       {s.stars && <Stars radius={300} depth={60} count={4000} factor={5} fade speed={0.5} />}
       <mesh ref={setSunMesh} position={sunDir.clone().multiplyScalar(220)}>
@@ -230,9 +309,23 @@ export function World() {
       <pointLight ref={flashL} position={[10, 60, -10]} color="#cfd8ff" distance={0} decay={1} intensity={0} />
       <Terrain />
       {s.water && (
-        <mesh position={[0, WATER + 0.3, 0]}>
-          <planeGeometry args={[SIZE, SIZE, 120, 120]} onUpdate={(g) => { if (!g.userData["r"]) { g.rotateX(-Math.PI / 2); g.userData["r"] = 1; } }} />
-          <shaderMaterial vertexShader={waterVert} fragmentShader={waterFrag} uniforms={waterU} transparent depthWrite={false} />
+        <mesh ref={waterRef} position={[0, WATER + 0.3, 0]} receiveShadow>
+          <planeGeometry args={[SIZE, SIZE, 72, 72]} onUpdate={(g) => { if (!g.userData["r"]) { g.rotateX(-Math.PI / 2); g.userData["r"] = 1; } }} />
+          <MeshReflectorMaterial
+            mirror={Math.min(s.reflection, 1)}
+            resolution={512}
+            blur={[280, 100]}
+            mixBlur={0.82}
+            mixStrength={s.reflection}
+            depthScale={0.35}
+            minDepthThreshold={0.2}
+            maxDepthThreshold={1.1}
+            roughness={0.2 + s.waterOpacity * 0.4}
+            metalness={0.12}
+            color={s.waterColor}
+            transparent
+            opacity={s.waterOpacity}
+          />
         </mesh>
       )}
       {s.clouds && (

@@ -14,9 +14,9 @@ export type Settings = {
 };
 
 export const DEFAULTS: Settings = {
-  time: 9, daySpeed: 0, sunIntensity: 2.6, moonIntensity: 0.35, ambient: 0.5, scattering: 1.2, mie: 0.005, exposure: 1,
-  shadows: true, shadowRes: 2048, shadowDistance: 45, shadowSoftness: 3,
-  water: true, waveIntensity: 1, waterOpacity: 0.75, waterColor: "#2a8fb0", reflection: 1, rainRipples: true,
+  time: 8.5, daySpeed: 0, sunIntensity: 3.2, moonIntensity: 0.35, ambient: 0.72, scattering: 1.7, mie: 0.008, exposure: 1.05,
+  shadows: true, shadowRes: 2048, shadowDistance: 50, shadowSoftness: 4,
+  water: true, waveIntensity: 0.65, waterOpacity: 0.42, waterColor: "#527f79", reflection: 1.25, rainRipples: true,
   fog: true, fogDensity: 0.006, clouds: true, cloudDensity: 0.5, cloudSpeed: 1, cloudHeight: 40, cloudBrightness: 1, stars: true,
   weather: "clear", particleDensity: 0.6, lightning: true,
   grassAnim: true, windStrength: 0.6, leafAnim: true, fireflies: true, torches: true, torchFlicker: 0.5,
@@ -26,6 +26,7 @@ export const DEFAULTS: Settings = {
 };
 
 export const PRESETS: Record<string, Partial<Settings>> = {
+  "Minecraft Shader": { ...DEFAULTS, time: 8.5, sunIntensity: 3.2, ambient: 0.72, scattering: 1.7, mie: 0.008, exposure: 1.05, shadows: true, shadowRes: 2048, shadowDistance: 50, shadowSoftness: 4, water: true, waveIntensity: 0.65, waterOpacity: 0.42, waterColor: "#527f79", reflection: 1.25, fog: true, fogDensity: 0.004, clouds: true, bloom: true, bloomIntensity: 0.45, ao: true, aoIntensity: 1.4, godrays: true, chroma: false, vignette: false, tonemap: true, saturation: 0.08, contrast: 0.06, dpr: 1.25 },
   "Performance": { shadows: false, ao: false, bloom: false, dof: false, godrays: false, clouds: false, particleDensity: 0.25, dpr: 0.75, grain: false, chroma: false },
   "Balanced": { shadows: true, shadowRes: 1024, ao: false, bloom: true, dof: false, godrays: false, clouds: true, dpr: 1 },
   "High Quality": { shadows: true, shadowRes: 2048, ao: true, bloom: true, godrays: true, clouds: true, dpr: 1.25 },

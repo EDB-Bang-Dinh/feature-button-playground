@@ -22,10 +22,17 @@ export const Route = createFileRoute("/")({
 function Game() {
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-background">
-      <Canvas shadows="percentage" camera={{ position: [30, 22, 30], fov: 55, far: 2000 }} gl={{ antialias: false, powerPreference: "high-performance" }}
+      <Canvas shadows="percentage" camera={{ position: [0, 12, 28], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
         onCreated={({ gl }) => gl.domElement.parentElement?.parentElement?.setAttribute("data-scene-ready", "1")}>
         <Suspense fallback={null}><World /></Suspense>
       </Canvas>
+      <div aria-hidden="true" className="pointer-events-none absolute left-1/2 top-1/2 flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center text-white/90 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
+        <span className="absolute h-3 w-px bg-white/90" />
+        <span className="absolute h-px w-3 bg-white/90" />
+      </div>
+      <div className="pointer-events-none absolute bottom-4 left-4 rounded-md border border-white/20 bg-black/45 px-3 py-2 text-xs text-white/90 backdrop-blur-sm">
+        Nhấp để bắt đầu · WASD di chuyển · Space nhảy · chuột xoay góc nhìn
+      </div>
       <Panel />
     </div>
   );
