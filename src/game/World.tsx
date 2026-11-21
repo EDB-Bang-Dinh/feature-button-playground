@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { MeshReflectorMaterial, PointerLockControls, Sky, Stars } from "@react-three/drei";
 import { EffectComposer, Bloom, N8AO, DepthOfField, GodRays, ChromaticAberration, Vignette, Noise, ToneMapping, HueSaturation, BrightnessContrast } from "@react-three/postprocessing";
@@ -34,7 +34,7 @@ const U = {
   leaf: { uTime: { value: 0 }, uWind: { value: 0 } },
 };
 
-function Terrain() {
+const Terrain = memo(function Terrain() {
   const { blocks, trunks, leaves, grass } = useMemo(() => {
     const blocks: [number, number, number, THREE.Color][] = [], trunks: number[][] = [], leaves: number[][] = [], grass: number[][] = [];
     for (let x = 0; x < SIZE; x++) for (let z = 0; z < SIZE; z++) {
@@ -92,7 +92,7 @@ function Terrain() {
       <instancedMesh ref={gRef} args={[crossGeo, grassMat, grass.length]} frustumCulled={false} receiveShadow />
     </group>
   );
-}
+});
 
 
 
@@ -119,7 +119,7 @@ const flyFrag = `uniform float uVis; varying float vB; void main(){ float a = sm
 
 const TORCHES: [number, number][] = [[-4, 3], [6, -5], [-10, -8], [12, 9], [2, 14]];
 
-function FirstPersonMovement() {
+const FirstPersonMovement = memo(function FirstPersonMovement() {
   const { camera } = useThree();
   const keys = useRef(new Set<string>());
   const velocityY = useRef(0);
@@ -195,7 +195,7 @@ function FirstPersonMovement() {
   });
 
   return <PointerLockControls />;
-}
+});
 
 function skyColor(e: number, weather: string) {
   const night = new THREE.Color(0.02, 0.03, 0.07), dusk = new THREE.Color(0.95, 0.5, 0.3), day = new THREE.Color(0.55, 0.72, 0.95);
@@ -213,7 +213,7 @@ export function World() {
   const [sunMesh, setSunMesh] = useState<THREE.Mesh | null>(null);
   const torchLights = useRef<(THREE.PointLight | null)[]>([]);
   const waterRef = useRef<THREE.Mesh>(null);
-  const flash = useRef(0); const clock = useRef(0);
+  const flash = useRef(0); const clock = useRef(0); const timeUpdate = useRef(0);
 
   const sunDir = useMemo(() => {
     const a = ((s.time - 6) / 24) * Math.PI * 2;
@@ -226,7 +226,7 @@ export function World() {
   const partU = useMemo(() => ({ uTime: { value: 0 }, uSpeed: { value: 25 }, uSize: { value: 2 }, uSnow: { value: 0 }, uColor: { value: new THREE.Color() } }), []);
   const flyU = useMemo(() => ({ uTime: { value: 0 }, uVis: { value: 1 } }), []);
 
-  const partCount = Math.floor(8000 * s.particleDensity);
+  const partCount = s.weather === "clear" ? 0 : Math.floor(2500 * s.particleDensity);
   const partGeo = useMemo(() => {
     const g = new THREE.BufferGeometry(), p = new Float32Array(partCount * 3), r = new Float32Array(partCount);
     for (let i = 0; i < partCount; i++) { p[i * 3] = (Math.random() - 0.5) * 80; p[i * 3 + 1] = Math.random() * 50; p[i * 3 + 2] = (Math.random() - 0.5) * 80; r[i] = Math.random(); }
@@ -246,7 +246,13 @@ export function World() {
 
   useFrame((_, dRaw) => {
     const dt = Math.min(dRaw, 0.05); clock.current += dt; const t = clock.current; const g = useGame.getState();
-    if (g.daySpeed > 0) g.set({ time: (g.time + dt * g.daySpeed) % 24 });
+    if (g.daySpeed > 0) {
+      timeUpdate.current += dt;
+      if (timeUpdate.current >= 1 / 20) {
+        g.set({ time: (g.time + timeUpdate.current * g.daySpeed) % 24 });
+        timeUpdate.current = 0;
+      }
+    }
     if (waterRef.current) {
       const geometry = waterRef.current.geometry;
       const position = geometry.attributes["position"] as THREE.BufferAttribute;
@@ -296,7 +302,7 @@ export function World() {
     <>
       <FirstPersonMovement />
       {sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.85} turbidity={s.weather === "clear" ? 2.5 : 12} distance={4000} />}
-      {s.stars && <Stars radius={300} depth={60} count={4000} factor={5} fade speed={0.5} />}
+      {s.stars && <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />}
       <mesh ref={setSunMesh} position={sunDir.clone().multiplyScalar(220)}>
         <sphereGeometry args={[8, 16, 16]} /><meshBasicMaterial color={[3, 2.6, 1.8]} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />
       </mesh>
@@ -310,11 +316,11 @@ export function World() {
       <Terrain />
       {s.water && (
         <mesh ref={waterRef} position={[0, WATER + 0.3, 0]} receiveShadow>
-          <planeGeometry args={[SIZE, SIZE, 72, 72]} onUpdate={(g) => { if (!g.userData["r"]) { g.rotateX(-Math.PI / 2); g.userData["r"] = 1; } }} />
+          <planeGeometry args={[SIZE, SIZE, 32, 32]} onUpdate={(g) => { if (!g.userData["r"]) { g.rotateX(-Math.PI / 2); g.userData["r"] = 1; } }} />
           <MeshReflectorMaterial
             mirror={Math.min(s.reflection, 1)}
-            resolution={512}
-            blur={[280, 100]}
+            resolution={256}
+            blur={[140, 50]}
             mixBlur={0.82}
             mixStrength={s.reflection}
             depthScale={0.35}
