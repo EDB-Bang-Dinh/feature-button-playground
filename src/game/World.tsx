@@ -5,6 +5,7 @@ import { EffectComposer, Bloom, N8AO, DepthOfField, GodRays, ChromaticAberration
 import { BlendFunction, ToneMappingMode } from "postprocessing";
 import * as THREE from "three";
 import { useGame } from "./settings";
+import { buildTerrainChunks } from "./voxel-mesher";
 
 const SIZE = 72, WATER = 4.5;
 export const height = (x: number, z: number) =>
@@ -57,22 +58,21 @@ const Terrain = memo(function Terrain() {
     }
     return { blocks, trunks, leaves, grass };
   }, []);
+  const terrainChunks = useMemo(() => buildTerrainChunks(blocks), [blocks]);
   const tex = useMemo(noiseTex, []);
   const boxGeo = useMemo(() => new THREE.BoxGeometry(), []);
-  const ref = useRef<THREE.InstancedMesh>(null);
   const tRef = useRef<THREE.InstancedMesh>(null), lRef = useRef<THREE.InstancedMesh>(null), gRef = useRef<THREE.InstancedMesh>(null);
   const leafMat = useMemo(() => sway(new THREE.MeshStandardMaterial({ color: "#3f8a2c", map: tex, roughness: 0.92 }), U.leaf), [tex]);
   const grassMat = useMemo(() => sway(new THREE.MeshStandardMaterial({ color: "#6cbf3f", roughness: 0.95 }), U.grass), []);
   useEffect(() => {
     const m = new THREE.Matrix4();
-    blocks.forEach(([x, y, z, c], i) => { m.makeTranslation(x, y, z); ref.current!.setMatrixAt(i, m); ref.current!.setColorAt(i, c); });
-    ref.current!.instanceMatrix.needsUpdate = true; if (ref.current!.instanceColor) ref.current!.instanceColor.needsUpdate = true;
     trunks.forEach(([x, y, z], i) => { m.makeTranslation(x!, y!, z!); tRef.current!.setMatrixAt(i, m); }); tRef.current!.instanceMatrix.needsUpdate = true;
     leaves.forEach(([x, y, z], i) => { m.makeTranslation(x!, y!, z!); lRef.current!.setMatrixAt(i, m); }); lRef.current!.instanceMatrix.needsUpdate = true;
     const q = new THREE.Quaternion(), s = new THREE.Vector3(0.7, 0.7, 0.7);
     grass.forEach(([x, y, z, r], i) => { q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), r!); m.compose(new THREE.Vector3(x, y, z), q, s); gRef.current!.setMatrixAt(i, m); });
     gRef.current!.instanceMatrix.needsUpdate = true;
-  }, [blocks, trunks, leaves, grass]);
+  }, [trunks, leaves, grass]);
+  useEffect(() => () => terrainChunks.forEach(({ geometry }) => geometry.dispose()), [terrainChunks]);
   const crossGeo = useMemo(() => {
     const a = new THREE.PlaneGeometry(1, 1), b = new THREE.PlaneGeometry(1, 1); b.rotateY(Math.PI / 2);
     const g = new THREE.BufferGeometry(); const pos = [...a.attributes["position"]!.array, ...b.attributes["position"]!.array];
@@ -82,9 +82,11 @@ const Terrain = memo(function Terrain() {
   }, []);
   return (
     <group>
-      <instancedMesh ref={ref} args={[undefined, undefined, blocks.length]} frustumCulled={false} castShadow receiveShadow>
-        <boxGeometry /><meshStandardMaterial map={tex} roughness={0.94} />
-      </instancedMesh>
+      {terrainChunks.map(({ key, geometry }) => (
+        <mesh key={key} geometry={geometry} castShadow receiveShadow>
+          <meshStandardMaterial map={tex} roughness={0.94} vertexColors />
+        </mesh>
+      ))}
       <instancedMesh ref={tRef} args={[undefined, undefined, trunks.length]} frustumCulled={false} castShadow receiveShadow>
         <boxGeometry /><meshStandardMaterial color="#5b3d22" map={tex} roughness={0.9} />
       </instancedMesh>
