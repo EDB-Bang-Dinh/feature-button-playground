@@ -12,7 +12,7 @@ import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 export default defineConfig({
   vite: {
     server: {
-      allowedHosts: ["sb-5uo50c7zjv6o.vercel.run"],
+      allowedHosts: ["sb-5uo50c7zjv6o.vercel.run", "sb-47zn4cwik7bo.vercel.run"],
     },
   },
   tanstackStart: {
