@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Canvas } from "@react-three/fiber";
-import { Suspense } from "react";
+import { Suspense, useRef } from "react";
+import { FpsCounter } from "@/game/FpsCounter";
 import { World } from "@/game/World";
 import { Panel } from "@/game/Panel";
 
@@ -20,12 +21,21 @@ export const Route = createFileRoute("/")({
 });
 
 function Game() {
+  const fpsDisplayRef = useRef<HTMLSpanElement>(null);
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-background">
       <Canvas shadows="soft" camera={{ position: [0, 12, 28], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
         onCreated={({ gl }) => gl.domElement.parentElement?.parentElement?.setAttribute("data-scene-ready", "1")}>
-        <Suspense fallback={null}><World /></Suspense>
+        <Suspense fallback={null}>
+          <FpsCounter displayRef={fpsDisplayRef} />
+          <World />
+        </Suspense>
       </Canvas>
+      <div className="pointer-events-none absolute left-4 top-4 z-10 flex items-center gap-2 rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 font-mono text-xs text-white shadow-lg backdrop-blur-md">
+        <span className="text-emerald-300">FPS</span>
+        <span ref={fpsDisplayRef}>--</span>
+      </div>
       <div aria-hidden="true" className="pointer-events-none absolute left-1/2 top-1/2 flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center text-white/90 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
         <span className="absolute h-3 w-px bg-white/90" />
         <span className="absolute h-px w-3 bg-white/90" />
