@@ -4,7 +4,7 @@ export type Weather = "clear" | "rain" | "storm" | "snow";
 export type Settings = {
   time: number; daySpeed: number; sunIntensity: number; moonIntensity: number; ambient: number; scattering: number; mie: number; exposure: number;
   shadows: boolean; shadowRes: number; shadowDistance: number; shadowSoftness: number;
-  water: boolean; waveIntensity: number; waterOpacity: number; waterColor: string; reflection: number; rainRipples: boolean;
+  water: boolean; waveIntensity: number; waterOpacity: number; waterColor: string; reflection: number; waterResolution: number; waterSegments: number; rainRipples: boolean;
   fog: boolean; fogDensity: number; clouds: boolean; cloudDensity: number; cloudSpeed: number; cloudHeight: number; cloudBrightness: number; stars: boolean;
   weather: Weather; particleDensity: number; lightning: boolean;
   grassAnim: boolean; windStrength: number; leafAnim: boolean; fireflies: boolean; torches: boolean; torchFlicker: number;
@@ -14,23 +14,24 @@ export type Settings = {
 };
 
 export const DEFAULTS: Settings = {
-  time: 8.5, daySpeed: 0, sunIntensity: 3.2, moonIntensity: 0.35, ambient: 0.72, scattering: 1.7, mie: 0.008, exposure: 1.05,
-  shadows: true, shadowRes: 1024, shadowDistance: 50, shadowSoftness: 4,
-  water: true, waveIntensity: 0.65, waterOpacity: 0.42, waterColor: "#527f79", reflection: 1.25, rainRipples: true,
-  fog: true, fogDensity: 0.006, clouds: true, cloudDensity: 0.5, cloudSpeed: 1, cloudHeight: 40, cloudBrightness: 1, stars: true,
+  time: 17, daySpeed: 0, sunIntensity: 3.4, moonIntensity: 0.35, ambient: 0.72, scattering: 1.8, mie: 0.009, exposure: 1.08,
+  shadows: true, shadowRes: 2048, shadowDistance: 44, shadowSoftness: 2.5,
+  water: true, waveIntensity: 0.75, waterOpacity: 0.4, waterColor: "#3f858a", reflection: 1.4, waterResolution: 512, waterSegments: 64, rainRipples: true,
+  fog: true, fogDensity: 0.004, clouds: true, cloudDensity: 0.55, cloudSpeed: 0.8, cloudHeight: 40, cloudBrightness: 1.15, stars: true,
   weather: "clear", particleDensity: 0.6, lightning: true,
   grassAnim: true, windStrength: 0.6, leafAnim: true, fireflies: true, torches: true, torchFlicker: 0.5,
-  bloom: true, bloomIntensity: 0.8, ao: false, aoIntensity: 2, dof: false, dofFocus: 0.02, godrays: false,
-  chroma: false, chromaAmount: 0.0015, vignette: true, vignetteAmount: 0.45, grain: false, grainAmount: 0.15,
-  tonemap: true, contrast: 0.08, saturation: 0.15, hue: 0, dpr: 1,
+  bloom: true, bloomIntensity: 0.9, ao: true, aoIntensity: 1.6, dof: false, dofFocus: 0.02, godrays: true,
+  chroma: false, chromaAmount: 0.0015, vignette: true, vignetteAmount: 0.35, grain: false, grainAmount: 0.15,
+  tonemap: true, contrast: 0.08, saturation: 0.1, hue: 0, dpr: 1.5,
 };
 
 export const PRESETS: Record<string, Partial<Settings>> = {
-  "Minecraft Shader": { ...DEFAULTS, time: 8.5, sunIntensity: 3.2, ambient: 0.72, scattering: 1.7, mie: 0.008, exposure: 1.05, shadows: true, shadowRes: 2048, shadowDistance: 50, shadowSoftness: 4, water: true, waveIntensity: 0.65, waterOpacity: 0.42, waterColor: "#527f79", reflection: 1.25, fog: true, fogDensity: 0.004, clouds: true, bloom: true, bloomIntensity: 0.45, ao: true, aoIntensity: 1.4, godrays: true, chroma: false, vignette: false, tonemap: true, saturation: 0.08, contrast: 0.06, dpr: 1.25 },
-  "Performance": { shadows: false, ao: false, bloom: false, dof: false, godrays: false, clouds: false, particleDensity: 0.25, dpr: 0.75, grain: false, chroma: false },
-  "Balanced": { shadows: true, shadowRes: 1024, ao: false, bloom: true, dof: false, godrays: false, clouds: true, dpr: 1 },
-  "High Quality": { shadows: true, shadowRes: 2048, ao: true, bloom: true, godrays: true, clouds: true, dpr: 1.25 },
-  "Ultra Realistic": { shadows: true, shadowRes: 4096, shadowSoftness: 4, ao: true, aoIntensity: 3, bloom: true, godrays: true, dpr: 1.5, saturation: 0.1, contrast: 0.1 },
+  "Minecraft Shader": { ...DEFAULTS, time: 8.5, sunIntensity: 3.2, ambient: 0.72, scattering: 1.7, mie: 0.008, exposure: 1.05, shadows: true, shadowRes: 2048, shadowDistance: 50, shadowSoftness: 4, water: true, waveIntensity: 0.65, waterOpacity: 0.42, waterColor: "#527f79", reflection: 1.25, waterResolution: 512, waterSegments: 64, fog: true, fogDensity: 0.004, clouds: true, bloom: true, bloomIntensity: 0.45, ao: true, aoIntensity: 1.4, godrays: true, chroma: false, vignette: false, tonemap: true, saturation: 0.08, contrast: 0.06, dpr: 1.25 },
+  "Performance": { shadows: false, ao: false, bloom: false, dof: false, godrays: false, clouds: false, waterResolution: 128, waterSegments: 24, particleDensity: 0.25, dpr: 0.75, grain: false, chroma: false },
+  "Balanced": { shadows: true, shadowRes: 1024, ao: false, bloom: true, dof: false, godrays: false, clouds: true, waterResolution: 256, waterSegments: 40, dpr: 1 },
+  "High Quality": { shadows: true, shadowRes: 2048, ao: true, bloom: true, godrays: true, clouds: true, waterResolution: 512, waterSegments: 64, dpr: 1.25 },
+  "Ultra Realistic": { shadows: true, shadowRes: 4096, shadowSoftness: 4, ao: true, aoIntensity: 3, bloom: true, godrays: true, waterResolution: 768, waterSegments: 80, dpr: 1.75, saturation: 0.1, contrast: 0.1 },
+  "RTX Cinematic": { time: 17.2, sunIntensity: 3.6, ambient: 0.78, scattering: 2.1, mie: 0.01, exposure: 1.1, shadows: true, shadowRes: 4096, shadowDistance: 42, shadowSoftness: 2, water: true, waterResolution: 1024, waterSegments: 96, waveIntensity: 0.8, waterOpacity: 0.38, waterColor: "#347f86", reflection: 1.7, fog: true, fogDensity: 0.0035, clouds: true, cloudDensity: 0.55, cloudSpeed: 0.75, cloudBrightness: 1.2, stars: true, bloom: true, bloomIntensity: 1.05, ao: true, aoIntensity: 2.1, godrays: true, dof: false, chroma: false, vignette: true, vignetteAmount: 0.32, tonemap: true, saturation: 0.12, contrast: 0.08, dpr: 2 },
   "Cinematic": { dof: true, dofFocus: 0.02, grain: true, vignette: true, vignetteAmount: 0.7, chroma: true, time: 17.6, contrast: 0.15, saturation: 0.05 },
   "Fantasy": { hue: 0.35, saturation: 0.5, bloom: true, bloomIntensity: 2, fireflies: true, time: 19, godrays: true },
   "Vibrant": { saturation: 0.45, contrast: 0.12, time: 11, weather: "clear", bloomIntensity: 1 },
@@ -74,6 +75,8 @@ export const GROUPS: { name: string; ctl: Ctl[] }[] = [
     { k: "waveIntensity", label: "Độ mạnh sóng", t: "num", min: 0, max: 3, step: 0.05 },
     { k: "waterOpacity", label: "Độ đục nước", t: "num", min: 0.1, max: 1, step: 0.05 },
     { k: "reflection", label: "Độ phản chiếu", t: "num", min: 0, max: 2, step: 0.05 },
+    { k: "waterResolution", label: "Độ nét phản chiếu", t: "num", min: 128, max: 1024, step: 128 },
+    { k: "waterSegments", label: "Chi tiết gợn sóng", t: "num", min: 16, max: 128, step: 16 },
     { k: "waterColor", label: "Màu nước", t: "color" },
     { k: "rainRipples", label: "Gợn sóng mưa", t: "bool" },
   ]},

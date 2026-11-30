@@ -22,7 +22,7 @@ export const Route = createFileRoute("/")({
 function Game() {
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-background">
-      <Canvas shadows="percentage" camera={{ position: [0, 12, 28], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
+      <Canvas shadows="soft" camera={{ position: [0, 12, 28], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
         onCreated={({ gl }) => gl.domElement.parentElement?.parentElement?.setAttribute("data-scene-ready", "1")}>
         <Suspense fallback={null}><World /></Suspense>
       </Canvas>

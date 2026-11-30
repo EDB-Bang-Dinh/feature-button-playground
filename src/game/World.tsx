@@ -318,10 +318,10 @@ export function World() {
       <Terrain />
       {s.water && (
         <mesh ref={waterRef} position={[0, WATER + 0.3, 0]} receiveShadow>
-          <planeGeometry args={[SIZE, SIZE, 32, 32]} onUpdate={(g) => { if (!g.userData["r"]) { g.rotateX(-Math.PI / 2); g.userData["r"] = 1; } }} />
+          <planeGeometry args={[SIZE, SIZE, s.waterSegments, s.waterSegments]} onUpdate={(g) => { if (!g.userData["r"]) { g.rotateX(-Math.PI / 2); g.userData["r"] = 1; } }} />
           <MeshReflectorMaterial
             mirror={Math.min(s.reflection, 1)}
-            resolution={256}
+            resolution={s.waterResolution}
             blur={[140, 50]}
             mixBlur={0.82}
             mixStrength={s.reflection}
@@ -350,7 +350,7 @@ export function World() {
           <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.2, 0.2, 0.2]} /><meshBasicMaterial color={[4, 2, 0.6]} /></mesh>
           <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ffa040" distance={14} decay={1.6} />
         </group>); })}
-      <EffectComposer autoClear={false} multisampling={0} enableNormalPass={s.ao}>
+      <EffectComposer autoClear={false} multisampling={s.dpr >= 1.5 ? 4 : 0} enableNormalPass={s.ao}>
         <>{s.ao && <N8AO aoRadius={2} intensity={s.aoIntensity} distanceFalloff={1} />}</>
         <>{showGod && sunMesh && <GodRays sun={sunMesh} samples={40} density={0.96} decay={0.93} weight={0.4} exposure={0.5} blur />}</>
         <>{s.dof && <DepthOfField focusDistance={s.dofFocus} focalLength={0.03} bokehScale={4} />}</>
