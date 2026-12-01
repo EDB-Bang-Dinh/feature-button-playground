@@ -261,12 +261,15 @@ export function World() {
       const baseline = geometry.userData["baseline"] as Float32Array | undefined;
       if (!baseline) geometry.userData["baseline"] = Float32Array.from(position.array as ArrayLike<number>);
       else {
+        const phase = t * (1.1 + g.windStrength * 0.5);
         for (let i = 0; i < position.count; i++) {
           const x = baseline[i * 3]!;
-          const z = baseline[i * 3 + 1]!;
-          const phase = t * (1.1 + g.windStrength * 0.5);
-          const wave = g.waveIntensity * (0.045 * Math.sin(x * 0.42 + phase) + 0.035 * Math.sin(z * 0.55 - phase * 0.8) + 0.018 * Math.sin((x + z) * 0.82 + phase * 1.6));
-          position.setZ(i, baseline[i * 3 + 2]! - wave);
+          const z = baseline[i * 3 + 2]!;
+          const longWave = Math.sin((x + z * 0.28) * 0.3 + phase);
+          const crossWave = Math.sin((z - x * 0.22) * 0.52 - phase * 1.2);
+          const ripple = Math.sin((x - z) * 0.9 + phase * 1.7);
+          const wave = g.waveIntensity * (0.085 * longWave + 0.042 * crossWave + 0.018 * ripple);
+          position.setY(i, baseline[i * 3 + 1]! + wave);
         }
         position.needsUpdate = true;
         geometry.computeVertexNormals();
@@ -322,14 +325,14 @@ export function World() {
           <MeshReflectorMaterial
             mirror={Math.min(s.reflection, 1)}
             resolution={s.waterResolution}
-            blur={[140, 50]}
-            mixBlur={0.82}
+            blur={[72, 28]}
+            mixBlur={0.48}
             mixStrength={s.reflection}
-            depthScale={0.35}
+            depthScale={0.24}
             minDepthThreshold={0.2}
             maxDepthThreshold={1.1}
-            roughness={0.2 + s.waterOpacity * 0.4}
-            metalness={0.12}
+            roughness={0.12 + s.waterOpacity * 0.2}
+            metalness={0.2}
             color={s.waterColor}
             transparent
             opacity={s.waterOpacity}
