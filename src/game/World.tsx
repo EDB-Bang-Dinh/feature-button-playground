@@ -42,8 +42,8 @@ function updateWaterMaps(maps: WaterMaps, time: number, windStrength: number) {
       const a = 3 * u + 2 * v + time * speed;
       const b = -2 * u + 5 * v - time * speed * 1.25;
       const c = 7 * u + 6 * v + time * speed * 1.65;
-      const slopeX = 0.012 * Math.cos(a) * 3 - 0.006 * Math.cos(b) * 2 + 0.0025 * Math.cos(c) * 7;
-      const slopeY = 0.012 * Math.cos(a) * 2 + 0.006 * Math.cos(b) * 5 + 0.0025 * Math.cos(c) * 6;
+      const slopeX = 0.032 * Math.cos(a) * 3 - 0.014 * Math.cos(b) * 2 + 0.006 * Math.cos(c) * 7;
+      const slopeY = 0.032 * Math.cos(a) * 2 + 0.014 * Math.cos(b) * 5 + 0.006 * Math.cos(c) * 6;
       const inverseLength = 1 / Math.hypot(slopeX, slopeY, 1);
       const index = (y * maps.normal.size + x) * 4;
       maps.normal.data[index] = Math.round((0.5 - slopeX * inverseLength * 0.5) * 255);
@@ -335,8 +335,11 @@ export function World() {
           const z = -baseline[i * 3 + 1]!;
           const longWave = Math.sin((x + z * 0.28) * 0.3 + phase);
           const crossWave = Math.sin((z - x * 0.22) * 0.52 - phase * 1.2);
-          const ripple = Math.sin((x - z) * 0.9 + phase * 1.7);
-          const wave = g.waveIntensity * (0.085 * longWave + 0.042 * crossWave + 0.018 * ripple);
+          const ripple = Math.sin((x - z) * 1.05 + phase * 1.7);
+          const rawWave = g.waveIntensity * (0.34 * longWave + 0.18 * crossWave + 0.08 * ripple);
+          const terrainHeight = height(Math.round(x), Math.round(z));
+          const shorelineLimit = terrainHeight - (WATER + 0.08) - 0.02;
+          const wave = terrainHeight > WATER + 0.5 ? Math.min(rawWave, shorelineLimit) : rawWave;
           position.setZ(i, baseline[i * 3 + 2]! + wave);
         }
         position.needsUpdate = true;
@@ -395,7 +398,7 @@ export function World() {
       <pointLight ref={flashL} position={[10, 60, -10]} color="#cfd8ff" distance={0} decay={1} intensity={0} />
       <Terrain />
       {s.water && (
-        <mesh ref={waterRef} position={[0, WATER + 0.3, 0]} rotation-x={-Math.PI / 2} receiveShadow>
+        <mesh ref={waterRef} position={[0, WATER + 0.08, 0]} rotation-x={-Math.PI / 2} receiveShadow>
           <planeGeometry args={[SIZE, SIZE, s.waterSegments, s.waterSegments]} />
           <MeshReflectorMaterial
             mirror={Math.min(s.reflection, 0.6)}
@@ -433,7 +436,7 @@ export function World() {
           <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ffa040" distance={14} decay={1.6} />
         </group>); })}
       <EffectComposer autoClear={false} multisampling={s.dpr >= 1.5 ? 4 : 0} enableNormalPass={s.ao}>
-        <>{s.ao && <N8AO aoRadius={2} intensity={s.aoIntensity} distanceFalloff={1} />}</>
+        <>{s.ao && <N8AO aoRadius={0.9} intensity={s.aoIntensity} distanceFalloff={1} />}</>
         <>{showGod && sunMesh && <GodRays sun={sunMesh} samples={40} density={0.96} decay={0.93} weight={0.4} exposure={0.5} blur />}</>
         <>{s.dof && <DepthOfField focusDistance={s.dofFocus} focalLength={0.03} bokehScale={4} />}</>
         <>{s.bloom && <Bloom intensity={s.bloomIntensity} luminanceThreshold={0.85} mipmapBlur />}</>
