@@ -1,0 +1,274 @@
+import { useEffect, useRef } from "react";
+import { useFrame, useThree } from "@react-three/fiber";
+import * as THREE from "three";
+import { useGame, type Settings } from "../settings";
+import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
+import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
+import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, TRACE_FRAGMENT } from "./shaders";
+
+const RENDER_SCALE = 0.5;
+const MAX_SAMPLES = 2048;
+const SAMPLES_PER_FRAME = 2;
+const WATER_SURFACE_Y = WATER + 0.08;
+const TORCH_FLAME_LIFT = 0.6;
+const SUN_ANGULAR_RADIUS = 0.02;
+const TORCH_COLOR = new THREE.Color(1, 0.62, 0.28);
+const TORCH_POSITIONS = TORCHES.map(
+  ([x, z]) => new THREE.Vector3(x, Math.max(height(x, z), WATER) + 1 + TORCH_FLAME_LIFT, z),
+);
+const QUAD_VERTICES = new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]);
+
+function disablePathTracing() {
+  const state = useGame.getState();
+  state.setPathTracingStatus("error");
+  state.set({ pathTracing: false });
+}
+
+function lightingKey(s: Settings) {
+  return [s.time, s.sunIntensity, s.moonIntensity, s.ambient, s.weather, s.torches, s.water, s.waterColor, s.waterOpacity].join("|");
+}
+
+function setVec3(target: THREE.Vector3, color: THREE.Color, scale = 1) {
+  target.set(color.r * scale, color.g * scale, color.b * scale);
+}
+
+function createAccumulationTarget(width: number, depth: number) {
+  return new THREE.WebGLRenderTarget(width, depth, {
+    type: THREE.FloatType,
+    format: THREE.RGBAFormat,
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    depthBuffer: false,
+    stencilBuffer: false,
+  });
+}
+
+function createQuadScene(geometry: THREE.BufferGeometry, material: THREE.ShaderMaterial) {
+  const quadScene = new THREE.Scene();
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.frustumCulled = false;
+  quadScene.add(mesh);
+  return quadScene;
+}
+
+class VoxelPathTracer {
+  private readonly volume = new THREE.Data3DTexture(
+    buildVoxelVolume(getVoxelScene()),
+    VOXEL_GRID.x,
+    VOXEL_GRID.y,
+    VOXEL_GRID.z,
+  );
+
+  private readonly traceUniforms = {
+      uPrev: { value: null as THREE.Texture | null },
+      uVolume: { value: this.volume },
+      uGridOrigin: { value: VOXEL_GRID_ORIGIN.clone() },
+      uCamPos: { value: new THREE.Vector3() },
+      uCamForward: { value: new THREE.Vector3() },
+      uCamRight: { value: new THREE.Vector3() },
+      uCamUp: { value: new THREE.Vector3() },
+      uTanHalfFov: { value: 1 },
+      uAspect: { value: 1 },
+      uRenderSize: { value: new THREE.Vector2(1, 1) },
+      uSampleIndex: { value: 0 },
+      uLightDir: { value: new THREE.Vector3(0, 1, 0) },
+      uLightColor: { value: new THREE.Vector3() },
+      uSunRadius: { value: SUN_ANGULAR_RADIUS },
+      uSkyHorizon: { value: new THREE.Vector3() },
+      uSkyZenith: { value: new THREE.Vector3() },
+      uGroundColor: { value: new THREE.Vector3() },
+      uWaterOn: { value: 1 },
+      uWaterY: { value: WATER_SURFACE_Y },
+      uWaterAbsorb: { value: new THREE.Vector3() },
+      uWaterAmbient: { value: new THREE.Vector3() },
+      uTorchPos: { value: TORCH_POSITIONS.map((p) => p.clone()) },
+      uTorchColor: { value: new THREE.Vector3() },
+      uTorchEmission: { value: new THREE.Vector3() },
+  };
+
+  private readonly trace = new THREE.ShaderMaterial({
+    uniforms: this.traceUniforms,
+    vertexShader: FULLSCREEN_VERTEX,
+    fragmentShader: TRACE_FRAGMENT,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  private readonly displayUniforms = {
+    uAccum: { value: null as THREE.Texture | null },
+    uAccumSize: { value: new THREE.Vector2(1, 1) },
+    uExposure: { value: 1 },
+    uSamples: { value: 0 },
+  };
+
+  private readonly display = new THREE.ShaderMaterial({
+    uniforms: this.displayUniforms,
+    vertexShader: FULLSCREEN_VERTEX,
+    fragmentShader: DISPLAY_FRAGMENT,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  private readonly quad = new THREE.BufferGeometry();
+  private readonly traceScene: THREE.Scene;
+  private readonly displayScene: THREE.Scene;
+  private readonly quadCamera = new THREE.Camera();
+  private targets: THREE.WebGLRenderTarget[] = [];
+  private current = 0;
+  private samples = 0;
+  private stateKey = "";
+
+  constructor() {
+    this.volume.format = THREE.RGBAFormat;
+    this.volume.type = THREE.UnsignedByteType;
+    this.volume.minFilter = THREE.NearestFilter;
+    this.volume.magFilter = THREE.NearestFilter;
+    this.volume.generateMipmaps = false;
+    this.volume.unpackAlignment = 1;
+    this.volume.needsUpdate = true;
+    this.quad.setAttribute("position", new THREE.BufferAttribute(QUAD_VERTICES, 3));
+    this.traceScene = createQuadScene(this.quad, this.trace);
+    this.displayScene = createQuadScene(this.quad, this.display);
+  }
+
+  render(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, settings: Settings) {
+    const width = Math.max(1, Math.round(gl.domElement.width * RENDER_SCALE));
+    const depth = Math.max(1, Math.round(gl.domElement.height * RENDER_SCALE));
+    this.ensureTargets(width, depth);
+
+    camera.updateMatrixWorld();
+    const key = `${camera.matrixWorld.elements.join(",")}|${lightingKey(settings)}`;
+    if (key !== this.stateKey) {
+      this.stateKey = key;
+      this.samples = 0;
+    }
+
+    this.writeUniforms(camera, settings, width, depth);
+    for (let i = 0; i < SAMPLES_PER_FRAME && this.samples < MAX_SAMPLES; i++) this.traceSample(gl);
+    this.present(gl);
+  }
+
+  dispose() {
+    this.volume.dispose();
+    this.trace.dispose();
+    this.display.dispose();
+    this.quad.dispose();
+    this.targets.forEach((target) => target.dispose());
+    this.targets = [];
+  }
+
+  private ensureTargets(width: number, depth: number) {
+    const [first] = this.targets;
+    if (first && first.width === width && first.height === depth) return;
+    this.targets.forEach((target) => target.dispose());
+    this.targets = [createAccumulationTarget(width, depth), createAccumulationTarget(width, depth)];
+    this.current = 0;
+    this.samples = 0;
+  }
+
+  private writeUniforms(camera: THREE.PerspectiveCamera, s: Settings, width: number, depth: number) {
+    const u = this.traceUniforms;
+    const m = camera.matrixWorld;
+    u.uCamPos.value.setFromMatrixPosition(m);
+    u.uCamRight.value.setFromMatrixColumn(m, 0);
+    u.uCamUp.value.setFromMatrixColumn(m, 1);
+    u.uCamForward.value.setFromMatrixColumn(m, 2).negate();
+    u.uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+    u.uAspect.value = width / depth;
+    u.uRenderSize.value.set(width, depth);
+
+    const sunDir = sunDirection(s.time);
+    const day = sunDir.y > 0;
+    const lightDir = day ? sunDir : sunDir.clone().negate();
+    const dim = s.weather === "storm" ? 0.2 : s.weather === "clear" ? 1 : 0.45;
+    const glow = THREE.MathUtils.clamp(Math.abs(sunDir.y) * 4, 0, 1);
+    const sunHeat = THREE.MathUtils.clamp(sunDir.y * 3, 0, 1);
+    const lightColor = day
+      ? new THREE.Color(1, 0.6 + 0.4 * sunHeat, 0.4 + 0.55 * sunHeat).multiplyScalar(s.sunIntensity * glow * dim)
+      : new THREE.Color(0.6, 0.7, 1).multiplyScalar(s.moonIntensity * glow * dim);
+    u.uLightDir.value.copy(lightDir);
+    setVec3(u.uLightColor.value, lightColor);
+
+    const brightness = THREE.MathUtils.clamp(sunDir.y * 2 + 0.15, 0.05, 1);
+    const sky = skyColor(sunDir.y, s.weather);
+    const zenith = new THREE.Color(0.18, 0.34, 0.7).multiplyScalar(brightness).lerp(sky, 0.35);
+    setVec3(u.uSkyHorizon.value, sky, s.ambient);
+    setVec3(u.uSkyZenith.value, zenith, s.ambient);
+    setVec3(u.uGroundColor.value, new THREE.Color(0.12, 0.1, 0.07), s.ambient * (0.3 + 0.7 * brightness));
+
+    const waterColor = new THREE.Color(s.waterColor);
+    const absorbStrength = 0.5 + 1.5 * s.waterOpacity;
+    u.uWaterOn.value = s.water ? 1 : 0;
+    u.uWaterAbsorb.value.set(
+      (1 - waterColor.r) * absorbStrength + 0.02,
+      (1 - waterColor.g) * absorbStrength + 0.02,
+      (1 - waterColor.b) * absorbStrength + 0.02,
+    );
+    setVec3(u.uWaterAmbient.value, waterColor, 0.08 * brightness);
+
+    const nightFactor = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
+    const torchOn = s.torches ? 1 : 0;
+    setVec3(u.uTorchColor.value, TORCH_COLOR, torchOn * (0.6 + 2.5 * nightFactor));
+    u.uTorchEmission.value.set(1, 0.6, 0.25).multiplyScalar(torchOn * (1.5 + 4 * nightFactor));
+
+    this.displayUniforms.uExposure.value = s.exposure;
+  }
+
+  private traceSample(gl: THREE.WebGLRenderer) {
+    const read = this.targets[this.current]!;
+    const write = this.targets[1 - this.current]!;
+    this.traceUniforms.uPrev.value = read.texture;
+    this.traceUniforms.uSampleIndex.value = this.samples;
+    gl.setRenderTarget(write);
+    gl.render(this.traceScene, this.quadCamera);
+    this.current = 1 - this.current;
+    this.samples += 1;
+  }
+
+  private present(gl: THREE.WebGLRenderer) {
+    const accumulated = this.targets[this.current]!;
+    this.displayUniforms.uAccum.value = accumulated.texture;
+    this.displayUniforms.uAccumSize.value.set(accumulated.width, accumulated.height);
+    this.displayUniforms.uSamples.value = this.samples;
+    gl.setRenderTarget(null);
+    gl.render(this.displayScene, this.quadCamera);
+  }
+}
+
+export function PathTracer() {
+  const { gl, scene, camera } = useThree();
+  const tracerRef = useRef<VoxelPathTracer | null>(null);
+
+  useEffect(() => {
+    const context = gl.getContext();
+    const supportsFloatTargets =
+      context instanceof WebGL2RenderingContext && context.getExtension("EXT_color_buffer_float") !== null;
+    if (!supportsFloatTargets) {
+      disablePathTracing();
+      return;
+    }
+    const tracer = new VoxelPathTracer();
+    tracerRef.current = tracer;
+    useGame.getState().setPathTracingStatus("active");
+    return () => {
+      tracerRef.current = null;
+      tracer.dispose();
+    };
+  }, [gl]);
+
+  useFrame(() => {
+    const tracer = tracerRef.current;
+    if (!tracer) {
+      gl.render(scene, camera);
+      return;
+    }
+    try {
+      tracer.render(gl, camera as THREE.PerspectiveCamera, useGame.getState());
+    } catch (error) {
+      console.error("Path tracer failed; falling back to rasterized rendering.", error);
+      disablePathTracing();
+    }
+  }, 1);
+
+  return null;
+}
