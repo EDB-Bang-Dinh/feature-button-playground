@@ -8,6 +8,7 @@ import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, TRACE_FRAGMENT } from "./shaders";
 
 const RENDER_SCALE = 0.5;
 const MAX_SAMPLES = 2048;
+const SAMPLES_PER_FRAME = 2;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
 const SUN_ANGULAR_RADIUS = 0.02;
@@ -97,6 +98,7 @@ class VoxelPathTracer {
     uAccum: { value: null as THREE.Texture | null },
     uAccumSize: { value: new THREE.Vector2(1, 1) },
     uExposure: { value: 1 },
+    uSamples: { value: 0 },
   };
 
   private readonly display = new THREE.ShaderMaterial({
@@ -142,7 +144,7 @@ class VoxelPathTracer {
     }
 
     this.writeUniforms(camera, settings, width, depth);
-    if (this.samples < MAX_SAMPLES) this.traceSample(gl);
+    for (let i = 0; i < SAMPLES_PER_FRAME && this.samples < MAX_SAMPLES; i++) this.traceSample(gl);
     this.present(gl);
   }
 
@@ -174,7 +176,6 @@ class VoxelPathTracer {
     u.uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
     u.uAspect.value = width / depth;
     u.uRenderSize.value.set(width, depth);
-    u.uSampleIndex.value = this.samples;
 
     const sunDir = sunDirection(s.time);
     const day = sunDir.y > 0;
@@ -217,6 +218,7 @@ class VoxelPathTracer {
     const read = this.targets[this.current]!;
     const write = this.targets[1 - this.current]!;
     this.traceUniforms.uPrev.value = read.texture;
+    this.traceUniforms.uSampleIndex.value = this.samples;
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
@@ -227,6 +229,7 @@ class VoxelPathTracer {
     const accumulated = this.targets[this.current]!;
     this.displayUniforms.uAccum.value = accumulated.texture;
     this.displayUniforms.uAccumSize.value.set(accumulated.width, accumulated.height);
+    this.displayUniforms.uSamples.value = this.samples;
     gl.setRenderTarget(null);
     gl.render(this.displayScene, this.quadCamera);
   }

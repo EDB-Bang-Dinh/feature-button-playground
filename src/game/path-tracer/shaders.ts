@@ -41,7 +41,7 @@ const int MAX_DIFFUSE_BOUNCES = 4;
 const float SHADOW_EPSILON = 0.002;
 const float TORCH_FLAME_RADIUS = 0.12;
 const float WATER_HALF_EXTENT = 36.0;
-const float SAMPLE_CLAMP = 24.0;
+const float SAMPLE_CLAMP = 12.0;
 
 uint gSeed;
 
@@ -326,6 +326,7 @@ export const DISPLAY_FRAGMENT = /* glsl */ `
 uniform sampler2D uAccum;
 uniform vec2 uAccumSize;
 uniform float uExposure;
+uniform float uSamples;
 varying vec2 vUv;
 
 vec3 fetchAccum(ivec2 p) {
@@ -337,15 +338,41 @@ vec3 acesFilm(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
+// Edge-aware box filter: smooths grain while few samples are accumulated,
+// weighting neighbours by luminance difference so lit edges stay sharp.
+vec3 filteredAccum(ivec2 p, int radius) {
+  vec3 center = fetchAccum(p);
+  float centerLuma = dot(center, vec3(0.2126, 0.7152, 0.0722));
+  vec3 sum = vec3(0.0);
+  float weightSum = 0.0;
+  for (int dy = -3; dy <= 3; dy++) {
+    for (int dx = -3; dx <= 3; dx++) {
+      if (abs(dx) > radius || abs(dy) > radius) continue;
+      vec3 s = fetchAccum(p + ivec2(dx, dy));
+      float luma = dot(s, vec3(0.2126, 0.7152, 0.0722));
+      float w = 1.0 / (1.0 + 8.0 * abs(luma - centerLuma) / (centerLuma + 0.05));
+      sum += s * w;
+      weightSum += w;
+    }
+  }
+  return sum / weightSum;
+}
+
 void main() {
-  vec2 coord = vUv * uAccumSize - 0.5;
-  ivec2 base = ivec2(floor(coord));
-  vec2 f = coord - vec2(base);
-  vec3 c = mix(
-    mix(fetchAccum(base), fetchAccum(base + ivec2(1, 0)), f.x),
-    mix(fetchAccum(base + ivec2(0, 1)), fetchAccum(base + ivec2(1, 1)), f.x),
-    f.y
-  );
+  int radius = uSamples < 16.0 ? 3 : uSamples < 64.0 ? 2 : uSamples < 256.0 ? 1 : 0;
+  vec3 c;
+  if (radius > 0) {
+    c = filteredAccum(ivec2(floor(vUv * uAccumSize)), radius);
+  } else {
+    vec2 coord = vUv * uAccumSize - 0.5;
+    ivec2 base = ivec2(floor(coord));
+    vec2 f = coord - vec2(base);
+    c = mix(
+      mix(fetchAccum(base), fetchAccum(base + ivec2(1, 0)), f.x),
+      mix(fetchAccum(base + ivec2(0, 1)), fetchAccum(base + ivec2(1, 1)), f.x),
+      f.y
+    );
+  }
   c = acesFilm(c * uExposure);
   gl_FragColor = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
 }
