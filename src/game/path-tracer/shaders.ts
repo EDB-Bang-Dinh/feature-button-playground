@@ -350,7 +350,7 @@ vec3 filteredAccum(ivec2 p, int radius) {
       if (abs(dx) > radius || abs(dy) > radius) continue;
       vec3 s = fetchAccum(p + ivec2(dx, dy));
       float luma = dot(s, vec3(0.2126, 0.7152, 0.0722));
-      float w = 1.0 / (1.0 + 8.0 * abs(luma - centerLuma) / (centerLuma + 0.05));
+      float w = 1.0 / (1.0 + edgeSensitivity * abs(luma - centerLuma) / (centerLuma + 0.05));
       sum += s * w;
       weightSum += w;
     }
@@ -359,7 +359,8 @@ vec3 filteredAccum(ivec2 p, int radius) {
 }
 
 void main() {
-  int radius = uSamples < 16.0 ? 3 : uSamples < 64.0 ? 2 : uSamples < 256.0 ? 1 : 0;
+  int radius = uSamples < 64.0 ? 3 : uSamples < 256.0 ? 2 : uSamples < 1024.0 ? 1 : 0;
+  float edgeSensitivity = mix(1.25, 8.0, smoothstep(32.0, 256.0, uSamples));
   vec3 c;
   if (radius > 0) {
     c = filteredAccum(ivec2(floor(vUv * uAccumSize)), radius);

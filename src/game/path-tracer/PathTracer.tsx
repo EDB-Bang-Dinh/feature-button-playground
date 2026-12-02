@@ -9,6 +9,10 @@ import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, TRACE_FRAGMENT } from "./shaders";
 const RENDER_SCALE = 0.5;
 const MAX_SAMPLES = 2048;
 const SAMPLES_PER_FRAME = 2;
+const CAMERA_POSITION_EPSILON = 0.005;
+const CAMERA_ROTATION_EPSILON = 0.0008;
+const CAMERA_SETTLE_SECONDS = 0.18;
+const MIN_DISPLAY_SAMPLES = 64;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
 const SUN_ANGULAR_RADIUS = 0.02;
@@ -117,6 +121,12 @@ class VoxelPathTracer {
   private current = 0;
   private samples = 0;
   private stateKey = "";
+  private readonly cameraPosition = new THREE.Vector3();
+  private readonly cameraQuaternion = new THREE.Quaternion();
+  private readonly cameraAnchorPosition = new THREE.Vector3();
+  private readonly cameraAnchorQuaternion = new THREE.Quaternion();
+  private hasCameraAnchor = false;
+  private settledSeconds = 0;
 
   constructor() {
     this.volume.format = THREE.RGBAFormat;
@@ -131,21 +141,63 @@ class VoxelPathTracer {
     this.displayScene = createQuadScene(this.quad, this.display);
   }
 
-  render(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, settings: Settings) {
+  render(
+    gl: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    settings: Settings,
+    delta: number,
+  ): "settling" | "active" {
     const width = Math.max(1, Math.round(gl.domElement.width * RENDER_SCALE));
     const depth = Math.max(1, Math.round(gl.domElement.height * RENDER_SCALE));
     this.ensureTargets(width, depth);
 
     camera.updateMatrixWorld();
-    const key = `${camera.matrixWorld.elements.join(",")}|${lightingKey(settings)}`;
+    camera.getWorldPosition(this.cameraPosition);
+    camera.getWorldQuaternion(this.cameraQuaternion);
+
+    if (!this.hasCameraAnchor) {
+      this.cameraAnchorPosition.copy(this.cameraPosition);
+      this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
+      this.hasCameraAnchor = true;
+    }
+
+    const cameraMoved =
+      this.cameraPosition.distanceToSquared(this.cameraAnchorPosition) > CAMERA_POSITION_EPSILON ** 2 ||
+      this.cameraQuaternion.angleTo(this.cameraAnchorQuaternion) > CAMERA_ROTATION_EPSILON;
+    if (cameraMoved) {
+      this.cameraAnchorPosition.copy(this.cameraPosition);
+      this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
+      this.settledSeconds = 0;
+      this.samples = 0;
+    } else {
+      this.settledSeconds += delta;
+    }
+
+    const key = lightingKey(settings);
     if (key !== this.stateKey) {
       this.stateKey = key;
+      this.cameraAnchorPosition.copy(this.cameraPosition);
+      this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
+      this.settledSeconds = 0;
       this.samples = 0;
+    }
+
+    if (cameraMoved || this.settledSeconds < CAMERA_SETTLE_SECONDS) {
+      gl.setRenderTarget(null);
+      gl.render(scene, camera);
+      return "settling";
     }
 
     this.writeUniforms(camera, settings, width, depth);
     for (let i = 0; i < SAMPLES_PER_FRAME && this.samples < MAX_SAMPLES; i++) this.traceSample(gl);
+    if (this.samples < MIN_DISPLAY_SAMPLES) {
+      gl.setRenderTarget(null);
+      gl.render(scene, camera);
+      return "settling";
+    }
     this.present(gl);
+    return "active";
   }
 
   dispose() {
@@ -256,14 +308,17 @@ export function PathTracer() {
     };
   }, [gl]);
 
-  useFrame(() => {
+  useFrame((_, delta) => {
     const tracer = tracerRef.current;
     if (!tracer) {
       gl.render(scene, camera);
       return;
     }
     try {
-      tracer.render(gl, camera as THREE.PerspectiveCamera, useGame.getState());
+      const phase = tracer.render(gl, scene, camera as THREE.PerspectiveCamera, useGame.getState(), delta);
+      const status = useGame.getState().pathTracingStatus;
+      if (phase === "active" && status !== "active") useGame.getState().setPathTracingStatus("active");
+      if (phase === "settling" && status !== "settling") useGame.getState().setPathTracingStatus("settling");
     } catch (error) {
       console.error("Path tracer failed; falling back to rasterized rendering.", error);
       disablePathTracing();

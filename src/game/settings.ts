@@ -40,7 +40,7 @@ export const PRESETS: Record<string, Partial<Settings>> = {
   "Realistic Night": { time: 23, weather: "clear", stars: true, torches: true, fireflies: true, moonIntensity: 0.5, bloom: true },
 };
 
-export type PathTracingStatus = "disabled" | "building" | "active" | "error";
+export type PathTracingStatus = "disabled" | "building" | "settling" | "active" | "error";
 
 type Store = Settings & {
   pathTracingStatus: PathTracingStatus;

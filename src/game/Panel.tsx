@@ -61,8 +61,10 @@ export function Panel() {
       ? "Path tracing không khả dụng; ứng dụng đã quay về render thường."
       : s.pathTracing
         ? s.pathTracingStatus === "building"
-          ? "Đang dựng BVH và khởi tạo path tracer…"
-          : "Path tracing thật đang tích lũy mẫu."
+          ? "Đang khởi động path tracer…"
+          : s.pathTracingStatus === "settling"
+            ? "Path tracing đang chờ hình ổn định; đang hiển thị ảnh xem trước."
+            : "Path tracing đang tích lũy mẫu."
         : "Render thường";
 
   return (
@@ -98,8 +100,7 @@ export function Panel() {
               </p>
               {s.pathTracing && (
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-                  Khi path tracing bật, chuyển động, hạt thời tiết và hậu kỳ tạm dừng để tia hội tụ;
-                  các mục không tương thích sẽ bị khóa.
+                  Khi máy quay dừng, path tracing sẽ tự hội tụ lại; các mục không tương thích sẽ bị khóa.
                 </p>
               )}
             </div>
