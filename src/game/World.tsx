@@ -3,16 +3,13 @@ import { useFrame, useThree } from "@react-three/fiber";
 import { MeshReflectorMaterial, PointerLockControls, Sky, Stars } from "@react-three/drei";
 import { EffectComposer, Bloom, N8AO, DepthOfField, GodRays, ChromaticAberration, Vignette, Noise, ToneMapping, HueSaturation, BrightnessContrast } from "@react-three/postprocessing";
 import { BlendFunction, ToneMappingMode } from "postprocessing";
-import { GradientEquirectTexture } from "three-gpu-pathtracer";
 import * as THREE from "three";
-import { PathTracingController } from "./PathTracingController";
+import { PathTracer } from "./path-tracer/PathTracer";
 import { useGame } from "./settings";
 import { buildTerrainChunks } from "./voxel-mesher";
+import { SIZE, WATER, TORCHES, getVoxelScene, hash, height, skyColor, sunDirection } from "./terrain";
 
-const SIZE = 72, WATER = 4.5;
-export const height = (x: number, z: number) =>
-  Math.floor(6 + 4 * Math.sin(x * 0.15) * Math.cos(z * 0.12) + 3 * Math.sin(x * 0.05 + z * 0.07) + 2 * Math.cos(z * 0.2 + x * 0.03));
-const hash = (x: number, z: number) => { const s = Math.sin(x * 127.1 + z * 311.7) * 43758.5453; return s - Math.floor(s); };
+export { height } from "./terrain";
 
 function noiseTex() {
   const c = document.createElement("canvas"); c.width = c.height = 16; const g = c.getContext("2d")!;
@@ -91,28 +88,7 @@ const U = {
 };
 
 const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean }) {
-  const { blocks, trunks, leaves, grass } = useMemo(() => {
-    const blocks: [number, number, number, THREE.Color][] = [], trunks: number[][] = [], leaves: number[][] = [], grass: number[][] = [];
-    for (let x = 0; x < SIZE; x++) for (let z = 0; z < SIZE; z++) {
-      const wx = x - SIZE / 2, wz = z - SIZE / 2, h = height(wx, wz);
-      const low = Math.min(h, height(wx + 1, wz), height(wx - 1, wz), height(wx, wz + 1), height(wx, wz - 1)) - 1;
-      for (let y = Math.max(low, h - 4); y <= h; y++) {
-        let c: string;
-        if (y === h) c = h <= WATER + 0.5 ? "#d8c58a" : h > 12 ? "#f2f4f7" : h > 10 ? "#8a8a8a" : "#5fa83b";
-        else c = y > h - 2 && h > WATER + 0.5 && h <= 10 ? "#7a5534" : "#7c7c7c";
-        blocks.push([wx, y, wz, new THREE.Color(c)]);
-      }
-      const r = hash(wx, wz);
-      if (h > WATER + 1 && h < 10) {
-        if (r < 0.025 && Math.abs(wx) < 33 && Math.abs(wz) < 33) {
-          for (let t = 1; t <= 4; t++) trunks.push([wx, h + t, wz]);
-          for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c2 = 0; c2 < 2; c2++) leaves.push([wx + a, h + 4 + c2, wz + b]);
-          leaves.push([wx, h + 6, wz]);
-        } else if (r > 0.55) grass.push([wx + (hash(wz, wx) - 0.5) * 0.6, h + 0.85, wz, r * 6.28]);
-      }
-    }
-    return { blocks, trunks, leaves, grass };
-  }, []);
+  const { blocks, trunks, leaves, grass } = useMemo(getVoxelScene, []);
   const terrainChunks = useMemo(() => buildTerrainChunks(blocks), [blocks]);
   const tex = useMemo(noiseTex, []);
   const boxGeo = useMemo(() => new THREE.BoxGeometry(), []);
@@ -179,8 +155,6 @@ const flyVert = `uniform float uTime; attribute float aR; varying float vB;
 void main(){ vec3 p = position + vec3(sin(uTime*0.6+aR*30.0), sin(uTime*1.3+aR*17.0)*0.5, cos(uTime*0.5+aR*23.0))*1.5;
  vec4 mv = modelViewMatrix * vec4(p,1.0); vB = 0.5 + 0.5*sin(uTime*3.0 + aR*50.0); gl_PointSize = 6.0*(30.0/-mv.z); gl_Position = projectionMatrix*mv; }`;
 const flyFrag = `uniform float uVis; varying float vB; void main(){ float a = smoothstep(0.5,0.0,length(gl_PointCoord-0.5)); gl_FragColor = vec4(vec3(1.6,1.4,0.4)*vB, a*vB*uVis); }`;
-
-const TORCHES: [number, number][] = [[-4, 3], [6, -5], [-10, -8], [12, 9], [2, 14]];
 
 const FirstPersonMovement = memo(function FirstPersonMovement() {
   const { camera } = useThree();
@@ -260,14 +234,6 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   return <PointerLockControls />;
 });
 
-function skyColor(e: number, weather: string) {
-  const night = new THREE.Color(0.02, 0.03, 0.07), dusk = new THREE.Color(0.95, 0.5, 0.3), day = new THREE.Color(0.55, 0.72, 0.95);
-  const c = dusk.clone().lerp(day, THREE.MathUtils.smoothstep(e, 0, 0.4));
-  const out = night.clone().lerp(c, THREE.MathUtils.smoothstep(e, -0.15, 0.05));
-  if (weather !== "clear") out.lerp(new THREE.Color(0.45, 0.48, 0.52).multiplyScalar(Math.max(e, 0.1) + 0.2), weather === "storm" ? 0.8 : 0.55);
-  return out;
-}
-
 export function World() {
   const s = useGame();
   const { scene, setDpr } = useThree();
@@ -278,10 +244,7 @@ export function World() {
   const waterRef = useRef<THREE.Mesh>(null);
   const flash = useRef(0); const clock = useRef(0); const timeUpdate = useRef(0);
 
-  const sunDir = useMemo(() => {
-    const a = ((s.time - 6) / 24) * Math.PI * 2;
-    return new THREE.Vector3(Math.cos(a), Math.sin(a), -0.35).normalize();
-  }, [s.time]);
+  const sunDir = useMemo(() => sunDirection(s.time), [s.time]);
   const sky = useMemo(() => skyColor(sunDir.y, s.weather), [sunDir.y, s.weather]);
   const dim = s.weather === "storm" ? 0.2 : s.weather === "clear" ? 1 : 0.45;
 
@@ -291,36 +254,12 @@ export function World() {
   const waterMaps = useMemo(createWaterMaps, []);
   const waterNormalScale = useMemo(() => new THREE.Vector2(4, 4), []);
   const pathWaterNormalScale = useMemo(() => new THREE.Vector2(0.8, 0.8), []);
-  const pathEnvironment = useMemo(() => new GradientEquirectTexture(64), []);
   const waterTextureTick = useRef(0);
 
   useEffect(() => () => {
     waterMaps.normal.texture.dispose();
     waterMaps.distortion.texture.dispose();
-    pathEnvironment.dispose();
-  }, [pathEnvironment, waterMaps]);
-
-  useEffect(() => {
-    if (!s.pathTracing) {
-      if (scene.environment === pathEnvironment) scene.environment = null;
-      scene.environmentIntensity = 1;
-      return;
-    }
-    scene.environment = pathEnvironment;
-    scene.environmentIntensity = Math.max(0.15, s.ambient) * 0.9;
-    return () => {
-      if (scene.environment === pathEnvironment) scene.environment = null;
-      scene.environmentIntensity = 1;
-    };
-  }, [pathEnvironment, s.ambient, s.pathTracing, scene]);
-
-  useEffect(() => {
-    if (!s.pathTracing) return;
-    pathEnvironment.topColor.copy(sky).multiplyScalar(1.1);
-    pathEnvironment.bottomColor.set("#38463c").lerp(sky, 0.16);
-    pathEnvironment.exponent = 1.25;
-    pathEnvironment.update();
-  }, [pathEnvironment, s.pathTracing, sky]);
+  }, [waterMaps]);
 
   const partCount = s.weather === "clear" ? 0 : Math.floor(2500 * s.particleDensity);
   const partGeo = useMemo(() => {
@@ -511,7 +450,7 @@ export function World() {
           <>{s.grain && <Noise opacity={s.grainAmount} blendFunction={BlendFunction.OVERLAY} />}</>
         </EffectComposer>
       )}
-      {s.pathTracing && <PathTracingController />}
+      {s.pathTracing && <PathTracer />}
     </>
   );
 }
