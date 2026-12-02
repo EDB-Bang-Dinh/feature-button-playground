@@ -110,6 +110,8 @@ class VoxelPathTracer {
       uWaterY: { value: WATER_SURFACE_Y },
       uWaterAbsorb: { value: new THREE.Vector3() },
       uWaterAmbient: { value: new THREE.Vector3() },
+      uTime: { value: 0 },
+      uWaveAmp: { value: 0.05 },
       uTorchPos: { value: TORCH_POSITIONS.map((p) => p.clone()) },
       uTorchColor: { value: new THREE.Vector3() },
       uTorchEmission: { value: new THREE.Vector3() },
@@ -241,26 +243,19 @@ class VoxelPathTracer {
       this.samples = 0;
     }
 
-    // Adaptive resolution: while the user is interacting we just show the fast
-    // raster render; once the view settles we switch to progressive PT.
-    if (interacting && settings.ptAdaptiveRes) {
-      gl.setRenderTarget(null);
-      gl.render(scene, camera);
-      return "settling";
-    }
-
+    // Always present the path-traced accumulation instead of falling back to the
+    // simplified (sky/cloud/postprocessing-free) raster scene. That raster
+    // preview was the source of the black flash on camera moves and on releasing
+    // pointer lock with ESC, since at night it is almost pure black. While the
+    // user is interacting we still drop to reduced resolution/bounces, but take
+    // extra samples per frame so the moving view stays bright and stable.
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
-    for (let i = 0; i < SAMPLES_PER_FRAME && this.samples < this.maxSamples; i++) this.traceSample(gl);
-
-    if (this.samples < MIN_DISPLAY_SAMPLES && !interacting) {
-      gl.setRenderTarget(null);
-      gl.render(scene, camera);
-      return "settling";
-    }
+    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 2 : SAMPLES_PER_FRAME;
+    for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl);
 
     this.present(gl, settings);
-    return "active";
+    return interacting ? "settling" : "active";
   }
 
   private reset() {
@@ -339,6 +334,9 @@ class VoxelPathTracer {
       (1 - waterColor.b) * absorbStrength + 0.02,
     );
     setVec3(u.uWaterAmbient.value, waterColor, 0.08 * brightness);
+
+    u.uTime.value = performance.now() * 0.001;
+    u.uWaveAmp.value = s.water ? THREE.MathUtils.clamp(0.03 + s.waveIntensity * 0.1, 0, 0.26) : 0;
 
     const nightFactor = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
     const torchOn = s.torches ? 1 : 0;

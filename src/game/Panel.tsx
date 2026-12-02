@@ -12,7 +12,6 @@ const PATH_TRACING_UNSUPPORTED: ReadonlySet<keyof Settings> = new Set([
   "shadowRes",
   "shadowDistance",
   "shadowSoftness",
-  "waveIntensity",
   "waterResolution",
   "waterSegments",
   "rainRipples",

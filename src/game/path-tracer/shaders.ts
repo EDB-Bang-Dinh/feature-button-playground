@@ -26,6 +26,8 @@ uniform vec3 uCamUp;
 uniform vec2 uRenderSize;
 uniform float uTanHalfFov;
 uniform float uAspect;
+uniform float uTime;
+uniform float uWaveAmp;
 
 const ivec3 GRID = ivec3(${VOXEL_GRID.x}, ${VOXEL_GRID.y}, ${VOXEL_GRID.z});
 const float PI = 3.14159265358979;
@@ -97,6 +99,19 @@ vec3 safeDirection(vec3 d) {
 vec3 rayDirection(vec2 jitteredPixel) {
   vec2 ndc = (jitteredPixel / uRenderSize) * 2.0 - 1.0;
   return normalize(uCamForward + ndc.x * uTanHalfFov * uAspect * uCamRight + ndc.y * uTanHalfFov * uCamUp);
+}
+
+// Analytic water surface: a few travelling sine waves give a perturbed normal so
+// the path-traced lake reflects the sky/sun with shimmer instead of a flat
+// mirror. Returns an upward (signY>0) or downward (signY<0) normal at world xz.
+vec3 waterNormal(vec2 xz, float signY) {
+  float p1 = dot(xz, vec2(0.55, 0.35)) + uTime * 0.9;
+  float p2 = dot(xz, vec2(-0.32, 0.68)) - uTime * 1.3;
+  float p3 = dot(xz, vec2(1.15, -0.85)) + uTime * 2.1;
+  float p4 = dot(xz, vec2(2.3, 1.7)) + uTime * 3.0;
+  float dhx = (0.33 * cos(p1) - 0.128 * cos(p2) + 0.288 * cos(p3) + 0.276 * cos(p4)) * uWaveAmp;
+  float dhz = (0.21 * cos(p1) + 0.272 * cos(p2) - 0.213 * cos(p3) + 0.204 * cos(p4)) * uWaveAmp;
+  return signY * normalize(vec3(-dhx, 1.0, -dhz));
 }
 
 // Amanatides-Woo voxel traversal. Origin is in grid space; returns first solid.
@@ -223,7 +238,7 @@ Hit intersectScene(vec3 ro, vec3 rd) {
       if (abs(p.x) < WATER_HALF_EXTENT && abs(p.z) < WATER_HALF_EXTENT) {
         hit.kind = 2;
         hit.t = waterT;
-        hit.normal = vec3(0.0, 1.0, 0.0);
+        hit.normal = waterNormal(vec2(p.x, p.z), 1.0);
       }
     }
   }
@@ -363,12 +378,23 @@ vec3 tracePath(vec3 origin, vec3 direction) {
 
     if (hit.kind == 2) {
       bool fromAbove = rd.y < 0.0;
-      vec3 n = fromAbove ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
+      vec3 wn = normalize(hit.normal);
+      vec3 n = fromAbove ? wn : -wn;
       float eta = fromAbove ? 1.0 / 1.333 : 1.333;
       vec3 refracted = refract(rd, n, eta);
       bool totalInternal = dot(refracted, refracted) < 1e-8;
-      float reflectance = totalInternal ? 1.0 : fresnelDielectric(abs(rd.y), eta);
+      float cosI = abs(dot(rd, n));
+      float reflectance = totalInternal ? 1.0 : fresnelDielectric(cosI, eta);
       if (totalInternal || random01() < reflectance) {
+        // Sparkle: when the rippled normal mirrors the view ray straight into
+        // the sun, add a sharp specular glint before casting the reflection.
+        if (fromAbove && dot(rd, n) < 0.0) {
+          vec3 hv = normalize(uLightDir - rd);
+          float glint = pow(max(dot(n, hv), 0.0), 250.0);
+          if (glint > 1e-4 && !occluded(p + n * SHADOW_EPSILON, uLightDir, 1000.0)) {
+            radiance += throughput * uLightColor * glint * 6.0;
+          }
+        }
         rd = reflect(rd, n);
         ro = p + n * SHADOW_EPSILON;
       } else {
@@ -441,7 +467,7 @@ void main() {
     if (waterT > 1e-4 && waterT < depth) {
       vec3 p = uCamPos + rd * waterT;
       if (abs(p.x) < WATER_HALF_EXTENT && abs(p.z) < WATER_HALF_EXTENT) {
-        n = rd.y > 0.0 ? vec3(0.0, -1.0, 0.0) : vec3(0.0, 1.0, 0.0);
+        n = waterNormal(vec2(p.x, p.z), rd.y > 0.0 ? -1.0 : 1.0);
         depth = waterT;
       }
     }
