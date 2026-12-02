@@ -11,6 +11,7 @@ export type Settings = {
   bloom: boolean; bloomIntensity: number; ao: boolean; aoIntensity: number; dof: boolean; dofFocus: number; godrays: boolean;
   chroma: boolean; chromaAmount: number; vignette: boolean; vignetteAmount: number; grain: boolean; grainAmount: number;
   tonemap: boolean; contrast: number; saturation: number; hue: number; dpr: number; pathTracing: boolean;
+  ptResolutionScale: number; ptMaxSamples: number; ptMaxBounces: number; ptDenoiser: boolean; ptAdaptiveRes: boolean;
 };
 
 export const DEFAULTS: Settings = {
@@ -23,15 +24,16 @@ export const DEFAULTS: Settings = {
   bloom: true, bloomIntensity: 0.38, ao: true, aoIntensity: 0.65, dof: false, dofFocus: 0.02, godrays: true,
   chroma: false, chromaAmount: 0.0015, vignette: true, vignetteAmount: 0.35, grain: false, grainAmount: 0.15,
   tonemap: true, contrast: 0.08, saturation: 0.16, hue: 0, dpr: 1.5, pathTracing: true,
+  ptResolutionScale: 1, ptMaxSamples: 256, ptMaxBounces: 4, ptDenoiser: true, ptAdaptiveRes: true,
 };
 
 export const PRESETS: Record<string, Partial<Settings>> = {
   "Minecraft Shader": { ...DEFAULTS, time: 17, sunIntensity: 2.6, ambient: 0.95, scattering: 1, mie: 0.003, exposure: 0.9, shadows: true, shadowRes: 2048, shadowDistance: 50, shadowSoftness: 4, water: true, waveIntensity: 0.58, waterOpacity: 0.96, waterColor: "#8baec2", reflection: 1.4, waterResolution: 512, waterSegments: 96, fog: true, fogDensity: 0.004, clouds: true, bloom: true, bloomIntensity: 0.35, ao: true, aoIntensity: 0.65, godrays: true, chroma: false, vignette: false, tonemap: true, saturation: 0.08, contrast: 0.06, dpr: 1.25 },
-  "Performance": { pathTracing: false, shadows: false, ao: false, bloom: false, dof: false, godrays: false, clouds: false, waterResolution: 128, waterSegments: 24, particleDensity: 0.25, dpr: 0.75, grain: false, chroma: false },
-  "Balanced": { pathTracing: false, shadows: true, shadowRes: 1024, ao: false, bloom: true, dof: false, godrays: false, clouds: true, waterResolution: 256, waterSegments: 40, dpr: 1 },
-  "High Quality": { shadows: true, shadowRes: 2048, ao: true, bloom: true, godrays: true, clouds: true, waterResolution: 512, waterSegments: 96, dpr: 1.25 },
-  "Ultra Realistic": { shadows: true, shadowRes: 4096, shadowSoftness: 4, ao: true, aoIntensity: 1.2, bloom: true, godrays: true, waterResolution: 768, waterSegments: 80, dpr: 1.75, saturation: 0.1, contrast: 0.1 },
-  "RTX Cinematic": { time: 17.2, sunIntensity: 2.8, ambient: 0.98, scattering: 1, mie: 0.003, exposure: 0.9, shadows: true, shadowRes: 4096, shadowDistance: 42, shadowSoftness: 2, water: true, waterResolution: 1024, waterSegments: 96, waveIntensity: 0.62, waterOpacity: 0.96, waterColor: "#8baec2", reflection: 1.6, fog: true, fogDensity: 0.0035, clouds: true, cloudDensity: 0.55, cloudSpeed: 0.75, cloudBrightness: 1.2, stars: true, bloom: true, bloomIntensity: 0.4, ao: true, aoIntensity: 0.8, godrays: true, dof: false, chroma: false, vignette: true, vignetteAmount: 0.32, tonemap: true, saturation: 0.12, contrast: 0.08, dpr: 2 },
+  "Performance": { pathTracing: false, shadows: false, ao: false, bloom: false, dof: false, godrays: false, clouds: false, waterResolution: 128, waterSegments: 24, particleDensity: 0.25, dpr: 0.75, grain: false, chroma: false, ptResolutionScale: 0.6, ptMaxSamples: 96, ptMaxBounces: 2 },
+  "Balanced": { pathTracing: false, shadows: true, shadowRes: 1024, ao: false, bloom: true, dof: false, godrays: false, clouds: true, waterResolution: 256, waterSegments: 40, dpr: 1, ptResolutionScale: 0.75, ptMaxSamples: 128, ptMaxBounces: 3 },
+  "High Quality": { shadows: true, shadowRes: 2048, ao: true, bloom: true, godrays: true, clouds: true, waterResolution: 512, waterSegments: 96, dpr: 1.25, ptResolutionScale: 1, ptMaxSamples: 256, ptMaxBounces: 4 },
+  "Ultra Realistic": { shadows: true, shadowRes: 4096, shadowSoftness: 4, ao: true, aoIntensity: 1.2, bloom: true, godrays: true, waterResolution: 768, waterSegments: 80, dpr: 1.75, saturation: 0.1, contrast: 0.1, ptResolutionScale: 1, ptMaxSamples: 512, ptMaxBounces: 5 },
+  "RTX Cinematic": { time: 17.2, sunIntensity: 2.8, ambient: 0.98, scattering: 1, mie: 0.003, exposure: 0.9, shadows: true, shadowRes: 4096, shadowDistance: 42, shadowSoftness: 2, water: true, waterResolution: 1024, waterSegments: 96, waveIntensity: 0.62, waterOpacity: 0.96, waterColor: "#8baec2", reflection: 1.6, fog: true, fogDensity: 0.0035, clouds: true, cloudDensity: 0.55, cloudSpeed: 0.75, cloudBrightness: 1.2, stars: true, bloom: true, bloomIntensity: 0.4, ao: true, aoIntensity: 0.8, godrays: true, dof: false, chroma: false, vignette: true, vignetteAmount: 0.32, tonemap: true, saturation: 0.12, contrast: 0.08, dpr: 2, ptResolutionScale: 1, ptMaxSamples: 512, ptMaxBounces: 5, ptDenoiser: true },
   "Cinematic": { dof: true, dofFocus: 0.02, grain: true, vignette: true, vignetteAmount: 0.7, chroma: true, time: 17.6, contrast: 0.15, saturation: 0.05 },
   "Fantasy": { hue: 0.35, saturation: 0.5, bloom: true, bloomIntensity: 2, fireflies: true, time: 19, godrays: true },
   "Vibrant": { saturation: 0.45, contrast: 0.12, time: 11, weather: "clear", bloomIntensity: 1 },
@@ -58,6 +60,13 @@ export const useGame = create<Store>((set) => ({
     const next = { ...DEFAULTS, ...PRESETS[n] };
     set({ ...next, pathTracingStatus: next.pathTracing ? "building" : "disabled" });
   },
+}));
+
+// Render-time stats kept in a separate store so frequent sample-count updates
+// never re-render World (which subscribes to the whole useGame store).
+export const usePTStats = create<{ samples: number; setSamples: (n: number) => void }>((set) => ({
+  samples: 0,
+  setSamples: (samples) => set({ samples }),
 }));
 
 export type Ctl =
@@ -118,6 +127,11 @@ export const GROUPS: { name: string; ctl: Ctl[] }[] = [
   ]},
   { name: "Hậu kỳ", ctl: [
     { k: "pathTracing", label: "Path tracing thật", t: "bool" },
+    { k: "ptResolutionScale", label: "Độ phân giải PT", t: "num", min: 0.5, max: 1, step: 0.05 },
+    { k: "ptMaxSamples", label: "Số mẫu tối đa", t: "num", min: 32, max: 1024, step: 32 },
+    { k: "ptMaxBounces", label: "Số lần nảy tối đa", t: "num", min: 1, max: 8, step: 1 },
+    { k: "ptDenoiser", label: "Bộ khử nhiễu", t: "bool" },
+    { k: "ptAdaptiveRes", label: "Hạ phân giải khi xoay", t: "bool" },
     { k: "bloom", label: "Bloom", t: "bool" },
     { k: "bloomIntensity", label: "Cường độ bloom", t: "num", min: 0, max: 4, step: 0.05 },
     { k: "ao", label: "Ambient Occlusion", t: "bool" },

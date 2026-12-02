@@ -1,18 +1,17 @@
 import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
-import { useGame, type Settings } from "../settings";
+import { useGame, usePTStats, type Settings } from "../settings";
 import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
 import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
-import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, TRACE_FRAGMENT } from "./shaders";
+import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT } from "./shaders";
 
-const RENDER_SCALE = 0.5;
-const MAX_SAMPLES = 2048;
 const SAMPLES_PER_FRAME = 2;
+const MIN_DISPLAY_SAMPLES = 16;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
-const CAMERA_SETTLE_SECONDS = 0.18;
-const MIN_DISPLAY_SAMPLES = 64;
+const CAMERA_SETTLE_SECONDS = 0.12;
+const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
 const SUN_ANGULAR_RADIUS = 0.02;
@@ -29,16 +28,41 @@ function disablePathTracing() {
 }
 
 function lightingKey(s: Settings) {
-  return [s.time, s.sunIntensity, s.moonIntensity, s.ambient, s.weather, s.torches, s.water, s.waterColor, s.waterOpacity].join("|");
+  return [s.time, s.sunIntensity, s.moonIntensity, s.ambient, s.weather, s.torches, s.water, s.waterColor, s.waterOpacity, s.ptMaxBounces].join("|");
+}
+
+// Render the accumulation at a fraction of the canvas (user quality), capped to
+// Full-HD so an RTX 3050 stays smooth; keep the aspect ratio when clamping.
+function computeRenderSize(cssWidth: number, cssHeight: number, scale: number) {
+  let w = Math.max(1, Math.round(cssWidth * scale));
+  let h = Math.max(1, Math.round(cssHeight * scale));
+  const pixels = w * h;
+  if (pixels > MAX_PIXELS) {
+    const f = Math.sqrt(MAX_PIXELS / pixels);
+    w = Math.max(1, Math.floor(w * f));
+    h = Math.max(1, Math.floor(h * f));
+  }
+  return { width: w, height: h };
 }
 
 function setVec3(target: THREE.Vector3, color: THREE.Color, scale = 1) {
   target.set(color.r * scale, color.g * scale, color.b * scale);
 }
 
-function createAccumulationTarget(width: number, depth: number) {
+function createFloatTarget(width: number, depth: number) {
   return new THREE.WebGLRenderTarget(width, depth, {
     type: THREE.FloatType,
+    format: THREE.RGBAFormat,
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    depthBuffer: false,
+    stencilBuffer: false,
+  });
+}
+
+function createByteTarget(width: number, depth: number) {
+  return new THREE.WebGLRenderTarget(width, depth, {
+    type: THREE.UnsignedByteType,
     format: THREE.RGBAFormat,
     minFilter: THREE.NearestFilter,
     magFilter: THREE.NearestFilter,
@@ -75,6 +99,7 @@ class VoxelPathTracer {
       uAspect: { value: 1 },
       uRenderSize: { value: new THREE.Vector2(1, 1) },
       uSampleIndex: { value: 0 },
+      uMaxBounces: { value: 4 },
       uLightDir: { value: new THREE.Vector3(0, 1, 0) },
       uLightColor: { value: new THREE.Vector3() },
       uSunRadius: { value: SUN_ANGULAR_RADIUS },
@@ -94,32 +119,52 @@ class VoxelPathTracer {
     uniforms: this.traceUniforms,
     vertexShader: FULLSCREEN_VERTEX,
     fragmentShader: TRACE_FRAGMENT,
+    glslVersion: THREE.GLSL3,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  // The guide-buffer pass reuses traceUniforms (camera, volume, grid, water), so
+  // a single writeUniforms call keeps both passes consistent.
+  private readonly gbuf = new THREE.ShaderMaterial({
+    uniforms: this.traceUniforms,
+    vertexShader: FULLSCREEN_VERTEX,
+    fragmentShader: GBUF_FRAGMENT,
+    glslVersion: THREE.GLSL3,
     depthTest: false,
     depthWrite: false,
   });
 
   private readonly displayUniforms = {
     uAccum: { value: null as THREE.Texture | null },
+    uGBuffer: { value: null as THREE.Texture | null },
     uAccumSize: { value: new THREE.Vector2(1, 1) },
     uExposure: { value: 1 },
     uSamples: { value: 0 },
+    uDenoise: { value: 1 },
   };
 
   private readonly display = new THREE.ShaderMaterial({
     uniforms: this.displayUniforms,
     vertexShader: FULLSCREEN_VERTEX,
     fragmentShader: DISPLAY_FRAGMENT,
+    glslVersion: THREE.GLSL3,
     depthTest: false,
     depthWrite: false,
   });
 
   private readonly quad = new THREE.BufferGeometry();
   private readonly traceScene: THREE.Scene;
+  private readonly gbufScene: THREE.Scene;
   private readonly displayScene: THREE.Scene;
   private readonly quadCamera = new THREE.Camera();
   private targets: THREE.WebGLRenderTarget[] = [];
+  private gbuffer: THREE.WebGLRenderTarget | null = null;
   private current = 0;
   private samples = 0;
+  private maxSamples = 256;
+  private bouncesEffective = -1;
+  private lastReported = -1;
   private stateKey = "";
   private readonly cameraPosition = new THREE.Vector3();
   private readonly cameraQuaternion = new THREE.Quaternion();
@@ -138,6 +183,7 @@ class VoxelPathTracer {
     this.volume.needsUpdate = true;
     this.quad.setAttribute("position", new THREE.BufferAttribute(QUAD_VERTICES, 3));
     this.traceScene = createQuadScene(this.quad, this.trace);
+    this.gbufScene = createQuadScene(this.quad, this.gbuf);
     this.displayScene = createQuadScene(this.quad, this.display);
   }
 
@@ -148,9 +194,8 @@ class VoxelPathTracer {
     settings: Settings,
     delta: number,
   ): "settling" | "active" {
-    const width = Math.max(1, Math.round(gl.domElement.width * RENDER_SCALE));
-    const depth = Math.max(1, Math.round(gl.domElement.height * RENDER_SCALE));
-    this.ensureTargets(width, depth);
+    const cssWidth = gl.domElement.width;
+    const cssHeight = gl.domElement.height;
 
     camera.updateMatrixWorld();
     camera.getWorldPosition(this.cameraPosition);
@@ -165,11 +210,11 @@ class VoxelPathTracer {
     const cameraMoved =
       this.cameraPosition.distanceToSquared(this.cameraAnchorPosition) > CAMERA_POSITION_EPSILON ** 2 ||
       this.cameraQuaternion.angleTo(this.cameraAnchorQuaternion) > CAMERA_ROTATION_EPSILON;
+
     if (cameraMoved) {
       this.cameraAnchorPosition.copy(this.cameraPosition);
       this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
-      this.settledSeconds = 0;
-      this.samples = 0;
+      this.reset();
     } else {
       this.settledSeconds += delta;
     }
@@ -179,46 +224,82 @@ class VoxelPathTracer {
       this.stateKey = key;
       this.cameraAnchorPosition.copy(this.cameraPosition);
       this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
-      this.settledSeconds = 0;
+      this.reset();
+    }
+
+    const interacting = cameraMoved || this.settledSeconds < CAMERA_SETTLE_SECONDS;
+    const scale = settings.ptAdaptiveRes && interacting
+      ? Math.min(settings.ptResolutionScale, 0.5)
+      : settings.ptResolutionScale;
+    const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, scale);
+    this.ensureTargets(width, depth);
+
+    this.maxSamples = settings.ptMaxSamples;
+    const bounces = interacting ? Math.min(settings.ptMaxBounces, 2) : settings.ptMaxBounces;
+    if (bounces !== this.bouncesEffective) {
+      this.bouncesEffective = bounces;
       this.samples = 0;
     }
 
-    if (cameraMoved || this.settledSeconds < CAMERA_SETTLE_SECONDS) {
+    // Adaptive resolution: while the user is interacting we just show the fast
+    // raster render; once the view settles we switch to progressive PT.
+    if (interacting && settings.ptAdaptiveRes) {
       gl.setRenderTarget(null);
       gl.render(scene, camera);
       return "settling";
     }
 
-    this.writeUniforms(camera, settings, width, depth);
-    for (let i = 0; i < SAMPLES_PER_FRAME && this.samples < MAX_SAMPLES; i++) this.traceSample(gl);
-    if (this.samples < MIN_DISPLAY_SAMPLES) {
+    this.writeUniforms(camera, settings, width, depth, bounces);
+    this.renderGuide(gl);
+    for (let i = 0; i < SAMPLES_PER_FRAME && this.samples < this.maxSamples; i++) this.traceSample(gl);
+
+    if (this.samples < MIN_DISPLAY_SAMPLES && !interacting) {
       gl.setRenderTarget(null);
       gl.render(scene, camera);
       return "settling";
     }
-    this.present(gl);
+
+    this.present(gl, settings);
     return "active";
+  }
+
+  private reset() {
+    this.settledSeconds = 0;
+    this.samples = 0;
+    this.reportSamples(true);
   }
 
   dispose() {
     this.volume.dispose();
     this.trace.dispose();
+    this.gbuf.dispose();
     this.display.dispose();
     this.quad.dispose();
     this.targets.forEach((target) => target.dispose());
     this.targets = [];
+    this.gbuffer?.dispose();
+    this.gbuffer = null;
   }
 
   private ensureTargets(width: number, depth: number) {
     const [first] = this.targets;
-    if (first && first.width === width && first.height === depth) return;
+    if (first && first.width === width && first.height === depth && this.gbuffer) return;
     this.targets.forEach((target) => target.dispose());
-    this.targets = [createAccumulationTarget(width, depth), createAccumulationTarget(width, depth)];
+    this.targets = [createFloatTarget(width, depth), createFloatTarget(width, depth)];
+    this.gbuffer?.dispose();
+    this.gbuffer = createByteTarget(width, depth);
     this.current = 0;
     this.samples = 0;
+    this.bouncesEffective = -1;
   }
 
-  private writeUniforms(camera: THREE.PerspectiveCamera, s: Settings, width: number, depth: number) {
+  private writeUniforms(
+    camera: THREE.PerspectiveCamera,
+    s: Settings,
+    width: number,
+    depth: number,
+    bounces: number,
+  ) {
     const u = this.traceUniforms;
     const m = camera.matrixWorld;
     u.uCamPos.value.setFromMatrixPosition(m);
@@ -228,6 +309,7 @@ class VoxelPathTracer {
     u.uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
     u.uAspect.value = width / depth;
     u.uRenderSize.value.set(width, depth);
+    u.uMaxBounces.value = bounces;
 
     const sunDir = sunDirection(s.time);
     const day = sunDir.y > 0;
@@ -260,10 +342,14 @@ class VoxelPathTracer {
 
     const nightFactor = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
     const torchOn = s.torches ? 1 : 0;
-    setVec3(u.uTorchColor.value, TORCH_COLOR, torchOn * (0.6 + 2.5 * nightFactor));
-    u.uTorchEmission.value.set(1, 0.6, 0.25).multiplyScalar(torchOn * (1.5 + 4 * nightFactor));
+    setVec3(u.uTorchColor.value, TORCH_COLOR, torchOn * (0.3 + 4.0 * nightFactor) * nightFactor);
+    u.uTorchEmission.value.set(1, 0.6, 0.25).multiplyScalar(torchOn * (0.5 + 6.0 * nightFactor) * nightFactor);
+  }
 
-    this.displayUniforms.uExposure.value = s.exposure;
+  private renderGuide(gl: THREE.WebGLRenderer) {
+    if (!this.gbuffer) return;
+    gl.setRenderTarget(this.gbuffer);
+    gl.render(this.gbufScene, this.quadCamera);
   }
 
   private traceSample(gl: THREE.WebGLRenderer) {
@@ -275,13 +361,25 @@ class VoxelPathTracer {
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
     this.samples += 1;
+    this.reportSamples(false);
   }
 
-  private present(gl: THREE.WebGLRenderer) {
+  private reportSamples(force: boolean) {
+    const next = this.samples;
+    if (force || next === 0 || next >= this.maxSamples || next - this.lastReported >= 8) {
+      this.lastReported = next;
+      usePTStats.getState().setSamples(next);
+    }
+  }
+
+  private present(gl: THREE.WebGLRenderer, s: Settings) {
     const accumulated = this.targets[this.current]!;
     this.displayUniforms.uAccum.value = accumulated.texture;
+    this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(accumulated.width, accumulated.height);
     this.displayUniforms.uSamples.value = this.samples;
+    this.displayUniforms.uExposure.value = s.exposure;
+    this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
     gl.setRenderTarget(null);
     gl.render(this.displayScene, this.quadCamera);
   }
@@ -299,12 +397,22 @@ export function PathTracer() {
       disablePathTracing();
       return;
     }
-    const tracer = new VoxelPathTracer();
+
+    let tracer: VoxelPathTracer;
+    try {
+      tracer = new VoxelPathTracer();
+    } catch (error) {
+      console.error("Path tracer failed to initialize; falling back to rasterized rendering.", error);
+      disablePathTracing();
+      return;
+    }
     tracerRef.current = tracer;
+    usePTStats.getState().setSamples(0);
     useGame.getState().setPathTracingStatus("active");
     return () => {
       tracerRef.current = null;
       tracer.dispose();
+      usePTStats.getState().setSamples(0);
     };
   }, [gl]);
 
@@ -315,10 +423,13 @@ export function PathTracer() {
       return;
     }
     try {
-      const phase = tracer.render(gl, scene, camera as THREE.PerspectiveCamera, useGame.getState(), delta);
-      const status = useGame.getState().pathTracingStatus;
-      if (phase === "active" && status !== "active") useGame.getState().setPathTracingStatus("active");
-      if (phase === "settling" && status !== "settling") useGame.getState().setPathTracingStatus("settling");
+      tracer.render(
+        gl,
+        scene,
+        camera as THREE.PerspectiveCamera,
+        useGame.getState(),
+        Math.min(delta, 0.05),
+      );
     } catch (error) {
       console.error("Path tracer failed; falling back to rasterized rendering.", error);
       disablePathTracing();

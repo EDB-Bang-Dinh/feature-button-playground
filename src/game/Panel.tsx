@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Switch } from "@/components/ui/switch";
 import { Slider } from "@/components/ui/slider";
-import { GROUPS, PRESETS, useGame, type Settings } from "./settings";
+import { GROUPS, PRESETS, useGame, usePTStats, type Settings } from "./settings";
 
 const WEATHER: Record<string, string> = { clear: "Nắng", rain: "Mưa", storm: "Bão", snow: "Tuyết" };
 const PATH_TRACING_UNSUPPORTED: ReadonlySet<keyof Settings> = new Set([
@@ -53,6 +53,7 @@ const PATH_TRACING_UNSUPPORTED: ReadonlySet<keyof Settings> = new Set([
 
 export function Panel() {
   const s = useGame();
+  const samples = usePTStats((st) => st.samples);
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState(0);
   const g = GROUPS[tab]!;
@@ -98,6 +99,22 @@ export function Panel() {
               >
                 {pathTracingMessage}
               </p>
+              {s.pathTracing && (
+                <div className="mt-2">
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span>Samples</span>
+                    <span className="font-mono text-primary">
+                      {samples} / {s.ptMaxSamples}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full bg-primary transition-[width] duration-100"
+                      style={{ width: `${Math.min(100, (samples / Math.max(1, s.ptMaxSamples)) * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
               {s.pathTracing && (
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
                   Khi máy quay dừng, path tracing sẽ tự hội tụ lại; các mục không tương thích sẽ bị khóa.

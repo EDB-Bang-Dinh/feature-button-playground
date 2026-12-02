@@ -1,47 +1,38 @@
 import { VOXEL_GRID } from "./voxel-volume";
 
+// All tracer passes are GLSL ES 3.00 (THREE.GLSL3) so we can use sampler3D,
+// textureSize(), uint bit math and explicit fragment outputs.
+
 export const FULLSCREEN_VERTEX = /* glsl */ `
-varying vec2 vUv;
+out vec2 vUv;
 void main() {
   vUv = position.xy * 0.5 + 0.5;
   gl_Position = vec4(position.xy, 0.0, 1.0);
 }
 `;
 
-export const TRACE_FRAGMENT = /* glsl */ `
-uniform sampler2D uPrev;
-uniform sampler3D uVolume;
+// Shared helpers compiled into both the trace pass and the guide-buffer pass.
+// Every uniform referenced here is also declared per-pass so the two programs
+// stay independent; traceUniforms supplies the values for both.
+const COMMON = /* glsl */ `
+precision highp float;
+precision highp int;
+uniform highp sampler3D uVolume;
 uniform vec3 uGridOrigin;
 uniform vec3 uCamPos;
 uniform vec3 uCamForward;
 uniform vec3 uCamRight;
 uniform vec3 uCamUp;
+uniform vec2 uRenderSize;
 uniform float uTanHalfFov;
 uniform float uAspect;
-uniform vec2 uRenderSize;
-uniform int uSampleIndex;
-uniform vec3 uLightDir;
-uniform vec3 uLightColor;
-uniform float uSunRadius;
-uniform vec3 uSkyHorizon;
-uniform vec3 uSkyZenith;
-uniform vec3 uGroundColor;
-uniform float uWaterOn;
-uniform float uWaterY;
-uniform vec3 uWaterAbsorb;
-uniform vec3 uWaterAmbient;
-uniform vec3 uTorchPos[5];
-uniform vec3 uTorchColor;
-uniform vec3 uTorchEmission;
 
 const ivec3 GRID = ivec3(${VOXEL_GRID.x}, ${VOXEL_GRID.y}, ${VOXEL_GRID.z});
 const float PI = 3.14159265358979;
-const int MAX_PATH_STEPS = 12;
-const int MAX_DIFFUSE_BOUNCES = 4;
-const float SHADOW_EPSILON = 0.002;
 const float TORCH_FLAME_RADIUS = 0.12;
 const float WATER_HALF_EXTENT = 36.0;
-const float SAMPLE_CLAMP = 12.0;
+const float SHADOW_EPSILON = 0.002;
+const int TORCH_COUNT = 5;
 
 uint gSeed;
 
@@ -54,6 +45,21 @@ uint pcgHash(uint v) {
 float random01() {
   gSeed = pcgHash(gSeed);
   return min(float(gSeed) * (1.0 / 4294967296.0), 0.99999994);
+}
+
+// Radix-`base` Van der Corput: low-discrepancy sequence used for the subpixel
+// jitter so the noise converges as an even dithered grid instead of clumps.
+float halton(uint p, uint base) {
+  float inv = 1.0 / float(base);
+  float f = inv;
+  float r = 0.0;
+  for (int i = 0; i < 24; i++) {
+    if (p == 0u) break;
+    r += f * float(p - (p / base) * base);
+    p /= base;
+    f *= inv;
+  }
+  return r;
 }
 
 void orthonormalBasis(vec3 n, out vec3 tangent, out vec3 bitangent) {
@@ -88,12 +94,18 @@ vec3 safeDirection(vec3 d) {
   );
 }
 
-bool solidAt(ivec3 c) {
-  return texelFetch(uVolume, c, 0).a > 0.5;
+vec3 rayDirection(vec2 jitteredPixel) {
+  vec2 ndc = (jitteredPixel / uRenderSize) * 2.0 - 1.0;
+  return normalize(uCamForward + ndc.x * uTanHalfFov * uAspect * uCamRight + ndc.y * uTanHalfFov * uCamUp);
 }
 
-// Amanatides-Woo voxel traversal. Origin and hit positions are in grid space.
-bool traverseVoxels(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitCell, out vec3 hitNormal) {
+// Amanatides-Woo voxel traversal. Origin is in grid space; returns first solid.
+bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitCell, out vec3 hitNormal, out vec3 hitAlbedo) {
+  hitT = 0.0;
+  hitCell = ivec3(0);
+  hitNormal = vec3(0.0);
+  hitAlbedo = vec3(0.0);
+
   vec3 rd = safeDirection(direction);
   vec3 invD = 1.0 / rd;
   vec3 t0 = (vec3(0.0) - origin) * invD;
@@ -113,9 +125,11 @@ bool traverseVoxels(vec3 origin, vec3 direction, float maxT, out float hitT, out
   vec3 tDelta = abs(invD);
 
   hitNormal = -sign(rd) * vec3(equal(tNear, vec3(tEnter)));
-  if (solidAt(cell)) {
+  vec4 first = texelFetch(uVolume, cell, 0);
+  if (first.a > 0.5) {
     hitT = tEnter;
     hitCell = cell;
+    hitAlbedo = first.rgb;
     return true;
   }
 
@@ -138,20 +152,39 @@ bool traverseVoxels(vec3 origin, vec3 direction, float maxT, out float hitT, out
     }
     if (hitT > tExit || hitT > maxT) return false;
     if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= GRID.x || cell.y >= GRID.y || cell.z >= GRID.z) return false;
-    if (solidAt(cell)) {
+    vec4 v = texelFetch(uVolume, cell, 0);
+    if (v.a > 0.5) {
       hitCell = cell;
+      hitAlbedo = v.rgb;
       return true;
     }
   }
   return false;
 }
+`;
 
-bool occluded(vec3 worldOrigin, vec3 dir, float maxDistance) {
-  float hitT;
-  ivec3 cell;
-  vec3 normal;
-  return traverseVoxels(worldOrigin - uGridOrigin, dir, maxDistance, hitT, cell, normal);
-}
+export const TRACE_FRAGMENT = COMMON + /* glsl */ `
+uniform sampler2D uPrev;
+uniform int uSampleIndex;
+uniform int uMaxBounces;
+uniform vec3 uLightDir;
+uniform vec3 uLightColor;
+uniform float uSunRadius;
+uniform vec3 uSkyHorizon;
+uniform vec3 uSkyZenith;
+uniform vec3 uGroundColor;
+uniform float uWaterOn;
+uniform float uWaterY;
+uniform vec3 uWaterAbsorb;
+uniform vec3 uWaterAmbient;
+uniform vec3 uTorchPos[5];
+uniform vec3 uTorchColor;
+uniform vec3 uTorchEmission;
+
+const int MAX_STEPS = 8;
+const float SAMPLE_CLAMP = 1.5;
+
+out vec4 fragColor;
 
 // kind: 0 miss, 1 voxel, 2 water surface, 3 torch flame
 struct Hit {
@@ -162,6 +195,11 @@ struct Hit {
   vec3 emission;
 };
 
+bool occluded(vec3 worldOrigin, vec3 dir, float maxDistance) {
+  float t; ivec3 c; vec3 n; vec3 a;
+  return dda(worldOrigin - uGridOrigin, dir, maxDistance, t, c, n, a);
+}
+
 Hit intersectScene(vec3 ro, vec3 rd) {
   Hit hit;
   hit.kind = 0;
@@ -170,14 +208,12 @@ Hit intersectScene(vec3 ro, vec3 rd) {
   hit.albedo = vec3(0.0);
   hit.emission = vec3(0.0);
 
-  float voxelT;
-  ivec3 cell;
-  vec3 voxelNormal;
-  if (traverseVoxels(ro - uGridOrigin, rd, hit.t, voxelT, cell, voxelNormal)) {
+  float voxelT; ivec3 cell; vec3 voxelNormal; vec3 voxelAlbedo;
+  if (dda(ro - uGridOrigin, rd, hit.t, voxelT, cell, voxelNormal, voxelAlbedo)) {
     hit.kind = 1;
     hit.t = voxelT;
     hit.normal = voxelNormal;
-    hit.albedo = texelFetch(uVolume, cell, 0).rgb;
+    hit.albedo = voxelAlbedo;
   }
 
   if (uWaterOn > 0.5 && abs(rd.y) > 1e-6) {
@@ -193,7 +229,7 @@ Hit intersectScene(vec3 ro, vec3 rd) {
   }
 
   if (dot(uTorchEmission, vec3(1.0)) > 0.0) {
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < TORCH_COUNT; k++) {
       vec3 oc = ro - uTorchPos[k];
       float b = dot(oc, rd);
       float c = dot(oc, oc) - TORCH_FLAME_RADIUS * TORCH_FLAME_RADIUS;
@@ -215,7 +251,7 @@ vec3 skyRadiance(vec3 d) {
   if (d.y < 0.0) return uGroundColor;
   vec3 c = mix(uSkyHorizon, uSkyZenith, smoothstep(0.0, 0.6, d.y));
   float sunAmount = max(dot(d, uLightDir), 0.0);
-  c += uLightColor * (0.15 * pow(sunAmount, 8.0) + 6.0 * smoothstep(0.9998, 0.9999, sunAmount));
+  c += uLightColor * (0.15 * pow(sunAmount, 8.0) + 2.5 * smoothstep(0.9998, 0.9999, sunAmount));
   return c;
 }
 
@@ -227,15 +263,89 @@ float fresnelDielectric(float cosI, float eta) {
   return 0.5 * (rs * rs + rp * rp);
 }
 
+vec3 waterAttenuation(vec3 p, vec3 lightDir) {
+  if (uWaterOn > 0.5 && p.y < uWaterY) {
+    float depth = max(uWaterY - p.y, 0.0);
+    return exp(-uWaterAbsorb * depth / max(lightDir.y, 0.05));
+  }
+  return vec3(1.0);
+}
+
+// Single-sample MIS across the sun + every torch (balance heuristic). Each
+// bounce contributes the one direct-light estimate it picked, weighted by its
+// importance and divided by the sampling probability: unbiased, but much less
+// noisy than always summing the sun plus a random torch.
+vec3 directDiffuse(vec3 p, vec3 n, vec3 alb) {
+  float sunNd = max(dot(n, uLightDir), 0.0);
+  float wSun = dot(uLightColor, vec3(1.0)) * sunNd;
+
+  float wT[5];
+  float sumT = 0.0;
+  bool torchOn = dot(uTorchColor, vec3(1.0)) > 0.0;
+  for (int k = 0; k < TORCH_COUNT; k++) {
+    if (torchOn) {
+      vec3 lp = uTorchPos[k] - p;
+      float d2 = dot(lp, lp);
+      vec3 ld = lp * inversesqrt(d2);
+      wT[k] = dot(uTorchColor, vec3(1.0)) * max(dot(n, ld), 0.0) / (d2 + 1.0);
+    } else {
+      wT[k] = 0.0;
+    }
+    sumT += wT[k];
+  }
+
+  float total = wSun + sumT;
+  if (total <= 0.0) return vec3(0.0);
+
+  float xi = random01() * total;
+  vec3 radiance = vec3(0.0);
+
+  if (xi < wSun) {
+    vec3 sd = coneDirection(uLightDir, uSunRadius);
+    float ndl = dot(n, sd);
+    if (ndl > 0.0 && !occluded(p + n * SHADOW_EPSILON, sd, 1000.0)) {
+      vec3 c = uLightColor * (ndl / PI) * alb * waterAttenuation(p, sd);
+      radiance = c * (total / max(wSun, 1e-4));
+    }
+  } else {
+    float acc = wSun;
+    int chosen = -1;
+    for (int k = 0; k < TORCH_COUNT; k++) {
+      acc += wT[k];
+      if (xi < acc) { chosen = k; break; }
+    }
+    if (chosen >= 0 && torchOn) {
+      vec3 lp = uTorchPos[chosen] - p;
+      float d2 = dot(lp, lp);
+      float dd = sqrt(d2);
+      vec3 ld = lp / dd;
+      float ndl = dot(n, ld);
+      if (ndl > 0.0 && !occluded(p + n * SHADOW_EPSILON, ld, dd - 0.2)) {
+        vec3 c = uTorchColor * (ndl / (d2 + 1.0)) * (5.0 / PI) * alb;
+        radiance = c * (total / max(wT[chosen], 1e-4));
+      }
+    }
+  }
+  return radiance;
+}
+
+// Luminance clamp preserves hue: a stray bright sample is scaled down toward
+// the threshold instead of being flattened to white.
+vec3 clampRadiance(vec3 r) {
+  float luma = dot(r, vec3(0.2126, 0.7152, 0.0722));
+  if (luma > SAMPLE_CLAMP) r *= SAMPLE_CLAMP / luma;
+  return min(r, vec3(SAMPLE_CLAMP * 3.0));
+}
+
 vec3 tracePath(vec3 origin, vec3 direction) {
   vec3 ro = origin;
   vec3 rd = direction;
   vec3 throughput = vec3(1.0);
   vec3 radiance = vec3(0.0);
   bool submerged = uWaterOn > 0.5 && origin.y < uWaterY;
-  int diffuseBounces = 0;
 
-  for (int bounce = 0; bounce < MAX_PATH_STEPS; bounce++) {
+  for (int bounce = 0; bounce < MAX_STEPS; bounce++) {
+    if (bounce >= uMaxBounces) break;
     Hit hit = intersectScene(ro, rd);
     if (submerged) throughput *= exp(-uWaterAbsorb * min(hit.t, 40.0));
 
@@ -272,37 +382,13 @@ vec3 tracePath(vec3 origin, vec3 direction) {
     vec3 n = hit.normal;
     vec3 albedo = hit.albedo;
 
-    vec3 sunDir = coneDirection(uLightDir, uSunRadius);
-    float sunCos = dot(n, sunDir);
-    if (sunCos > 0.0 && !occluded(p + n * SHADOW_EPSILON, sunDir, 1000.0)) {
-      vec3 sunAttenuation = vec3(1.0);
-      if (submerged) {
-        float depth = max(uWaterY - p.y, 0.0);
-        sunAttenuation = exp(-uWaterAbsorb * depth / max(sunDir.y, 0.05));
-      }
-      radiance += throughput * albedo * uLightColor * sunAttenuation * (sunCos / PI);
-    }
+    radiance += throughput * directDiffuse(p, n, albedo);
 
-    if (dot(uTorchColor, vec3(1.0)) > 0.0) {
-      int k = min(int(random01() * 5.0), 4);
-      vec3 toTorch = uTorchPos[k] - p;
-      float dist2 = dot(toTorch, toTorch);
-      float dist = sqrt(dist2);
-      vec3 torchDir = toTorch / dist;
-      float torchCos = dot(n, torchDir);
-      if (torchCos > 0.0 && !occluded(p + n * SHADOW_EPSILON, torchDir, dist - 0.2)) {
-        radiance += throughput * albedo * uTorchColor * (torchCos / (dist2 + 1.0)) * (5.0 / PI);
-      }
-    }
-
-    if (diffuseBounces >= MAX_DIFFUSE_BOUNCES) break;
-    diffuseBounces++;
+    // Russian roulette after the first couple of bounces.
     throughput *= albedo;
-    if (diffuseBounces > 2) {
-      float survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.02, 1.0);
-      if (random01() > survive) break;
-      throughput /= survive;
-    }
+    float survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.04, 1.0);
+    if (bounce > 1 && random01() > survive) break;
+    throughput /= survive;
     rd = cosineHemisphere(n);
     ro = p + n * SHADOW_EPSILON;
   }
@@ -311,70 +397,160 @@ vec3 tracePath(vec3 origin, vec3 direction) {
 
 void main() {
   gSeed = pcgHash(uint(gl_FragCoord.x) + uint(gl_FragCoord.y) * 9781u + uint(uSampleIndex) * 6271u);
-  vec2 pixel = gl_FragCoord.xy - 0.5 + vec2(random01(), random01());
-  vec2 ndc = (pixel / uRenderSize) * 2.0 - 1.0;
-  vec3 dir = normalize(uCamForward + ndc.x * uTanHalfFov * uAspect * uCamRight + ndc.y * uTanHalfFov * uCamUp);
-  vec3 radianceSample = min(tracePath(uCamPos, dir), vec3(SAMPLE_CLAMP));
+  vec2 jitter = vec2(
+    fract(halton(uint(uSampleIndex) + 1u, 2u) + gl_FragCoord.x * 0.6180339887),
+    fract(halton(uint(uSampleIndex) + 1u, 3u) + gl_FragCoord.y * 0.7548776662)
+  );
+  vec2 pixel = gl_FragCoord.xy - 0.5 + jitter;
+  vec3 dir = rayDirection(pixel);
+
+  vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir));
 
   vec3 previous = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
-  vec3 accumulated = uSampleIndex == 0 ? radianceSample : mix(previous, radianceSample, 1.0 / float(uSampleIndex + 1));
-  gl_FragColor = vec4(accumulated, 1.0);
+  vec3 accumulated = uSampleIndex == 0 ? sampleRadiance : mix(previous, sampleRadiance, 1.0 / float(uSampleIndex + 1));
+  fragColor = vec4(accumulated, 1.0);
 }
 `;
 
+// Single primary ray per pixel: writes surface normal + normalized linear depth
+// as the edge guide for the denoiser (a lightweight G-buffer).
+export const GBUF_FRAGMENT = COMMON + /* glsl */ `
+uniform float uWaterOn;
+uniform float uWaterY;
+uniform vec3 uTorchPos[5];
+
+const float DEPTH_MAX = 110.0;
+
+out vec4 fragColor;
+
+void main() {
+  vec3 dir = rayDirection(gl_FragCoord.xy);
+  vec3 rd = safeDirection(dir);
+  vec3 gridRo = uCamPos - uGridOrigin;
+
+  vec3 n;
+  float depth;
+
+  float voxelT; ivec3 cell; vec3 voxelNormal; vec3 voxelAlbedo;
+  bool hasVoxel = dda(gridRo, rd, 1e9, voxelT, cell, voxelNormal, voxelAlbedo);
+  n = hasVoxel ? voxelNormal : vec3(0.0);
+  depth = hasVoxel ? voxelT : 1e9;
+
+  if (uWaterOn > 0.5 && abs(rd.y) > 1e-6) {
+    float waterT = (uWaterY - uCamPos.y) / rd.y;
+    if (waterT > 1e-4 && waterT < depth) {
+      vec3 p = uCamPos + rd * waterT;
+      if (abs(p.x) < WATER_HALF_EXTENT && abs(p.z) < WATER_HALF_EXTENT) {
+        n = rd.y > 0.0 ? vec3(0.0, -1.0, 0.0) : vec3(0.0, 1.0, 0.0);
+        depth = waterT;
+      }
+    }
+  }
+
+  if (depth > 1e8) {
+    fragColor = vec4(0.5, 0.5, 1.0, 1.0);
+    return;
+  }
+
+  float depthNorm = clamp(depth / DEPTH_MAX, 0.0, 1.0);
+  fragColor = vec4(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, depthNorm, 1.0);
+}
+`;
+
+// Final composite: optional edge-aware (normal + depth guided) denoiser, then
+// ACES filmic tonemap and gamma encode to sRGB. GLSL3 for textureSize().
 export const DISPLAY_FRAGMENT = /* glsl */ `
+precision highp float;
 uniform sampler2D uAccum;
+uniform sampler2D uGBuffer;
 uniform vec2 uAccumSize;
 uniform float uExposure;
 uniform float uSamples;
-varying vec2 vUv;
+uniform float uDenoise;
+in vec2 vUv;
+out vec4 fragColor;
 
 vec3 fetchAccum(ivec2 p) {
   ivec2 maxP = ivec2(uAccumSize) - 1;
   return max(texelFetch(uAccum, clamp(p, ivec2(0), maxP), 0).rgb, vec3(0.0));
 }
 
+vec3 gbuf(ivec2 p) {
+  ivec2 size = textureSize(uGBuffer, 0);
+  return texelFetch(uGBuffer, clamp(p, ivec2(0), size - ivec2(1)), 0).rgb;
+}
+
 vec3 acesFilm(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
-// Edge-aware box filter: smooths grain while few samples are accumulated,
-// weighting neighbours by luminance difference so lit edges stay sharp.
-vec3 filteredAccum(ivec2 p, int radius) {
-  vec3 center = fetchAccum(p);
-  float centerLuma = dot(center, vec3(0.2126, 0.7152, 0.0722));
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+vec3 decodeNormal(vec3 g) { vec2 p = g.xy * 2.0 - 1.0; return dot(p, p) < 1e-6 ? vec3(0.0, 0.0, 1.0) : normalize(vec3(p, 0.0)); }
+
+vec3 resample() {
+  vec2 coord = vUv * uAccumSize - 0.5;
+  ivec2 base = ivec2(floor(coord));
+  vec2 f = coord - vec2(base);
+  return mix(
+    mix(fetchAccum(base), fetchAccum(base + ivec2(1, 0)), f.x),
+    mix(fetchAccum(base + ivec2(0, 1)), fetchAccum(base + ivec2(1, 1)), f.x),
+    f.y
+  );
+}
+
+// Edge-aware filter guided by surface normal + depth: flat faces average wide,
+// silhouette and geometry edges are rejected so they stay sharp.
+vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSigma, float colorSigma) {
+  vec3 centerN = decodeNormal(gbuf(p));
+  float centerD = gbuf(p).z;
+  float centerL = luma(src);
+  float spatialDenom = float(radius * radius) + 1.0;
+
   vec3 sum = vec3(0.0);
   float weightSum = 0.0;
   for (int dy = -3; dy <= 3; dy++) {
     for (int dx = -3; dx <= 3; dx++) {
       if (abs(dx) > radius || abs(dy) > radius) continue;
+      float sp = float(dx * dx + dy * dy);
       vec3 s = fetchAccum(p + ivec2(dx, dy));
-      float luma = dot(s, vec3(0.2126, 0.7152, 0.0722));
-      float w = 1.0 / (1.0 + edgeSensitivity * abs(luma - centerLuma) / (centerLuma + 0.05));
+      vec3 g = gbuf(p + ivec2(dx, dy));
+      float fs = exp(-sp / spatialDenom);
+      // matching normals (dot -> 1) keep full weight, differing faces are cut.
+      float wNormal = exp(-max(1.0 - dot(centerN, decodeNormal(g)), 0.0) / (normalSigma * normalSigma));
+      float wDepth = exp(-abs(g.z - centerD) / (depthSigma * depthSigma + 1e-4));
+      float wColor = exp(-abs(luma(s) - centerL) / (colorSigma * (centerL + 0.05)));
+      float w = fs * wNormal * wDepth * wColor;
       sum += s * w;
       weightSum += w;
     }
   }
-  return sum / weightSum;
+  return sum / max(weightSum, 1e-4);
 }
 
 void main() {
-  int radius = uSamples < 64.0 ? 3 : uSamples < 256.0 ? 2 : uSamples < 1024.0 ? 1 : 0;
-  float edgeSensitivity = mix(1.25, 8.0, smoothstep(32.0, 256.0, uSamples));
   vec3 c;
-  if (radius > 0) {
-    c = filteredAccum(ivec2(floor(vUv * uAccumSize)), radius);
+  if (uDenoise < 0.5) {
+    c = resample();
   } else {
-    vec2 coord = vUv * uAccumSize - 0.5;
-    ivec2 base = ivec2(floor(coord));
-    vec2 f = coord - vec2(base);
-    c = mix(
-      mix(fetchAccum(base), fetchAccum(base + ivec2(1, 0)), f.x),
-      mix(fetchAccum(base + ivec2(0, 1)), fetchAccum(base + ivec2(1, 1)), f.x),
-      f.y
-    );
+    ivec2 p = ivec2(floor(vUv * uAccumSize));
+    float f = clamp((uSamples + 64.0) / 256.0, 0.0, 1.0);
+    float g = clamp((uSamples + 64.0) / 512.0, 0.0, 1.0);
+    int radius = uSamples < 32.0 ? 3 : uSamples < 128.0 ? 2 : uSamples < 384.0 ? 1 : 0;
+    float normalSigma = mix(0.05, 0.7, f);
+    float depthSigma = mix(0.012, 0.22, f);
+    float colorSigma = mix(0.05, 0.9, g);
+    c = fetchAccum(p);
+    int r = radius;
+    if (r <= 0) c = resample();
+    else if (r > 0) { c = denoisePass(c, p, r, normalSigma, depthSigma, colorSigma); }
+    r = min(radius * 2, 3);
+    if (radius > 0) { c = denoisePass(c, p, r, normalSigma, depthSigma, colorSigma); }
   }
+
+  if (c.r != c.r || c.g != c.g || c.b != c.b || !(abs(c.r) < 1e8) || !(abs(c.g) < 1e8) || !(abs(c.b) < 1e8)) c = vec3(0.0);
+  c = min(max(c, vec3(0.0)), vec3(16.0));
   c = acesFilm(c * uExposure);
-  gl_FragColor = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
+  fragColor = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
 }
 `;

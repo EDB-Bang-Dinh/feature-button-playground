@@ -4,6 +4,32 @@ import { Suspense, useRef } from "react";
 import { FpsCounter } from "@/game/FpsCounter";
 import { World } from "@/game/World";
 import { Panel } from "@/game/Panel";
+import { useGame, usePTStats } from "@/game/settings";
+
+const PT_STATUS: Record<string, string> = {
+  building: "khởi động",
+  settling: "ổn định",
+  active: "tích lũy",
+  error: "lỗi",
+  disabled: "tắt",
+};
+
+function PtSamplesBadge() {
+  const pathTracing = useGame((s) => s.pathTracing);
+  const status = useGame((s) => s.pathTracingStatus);
+  const samples = usePTStats((s) => s.samples);
+  if (!pathTracing) return null;
+  return (
+    <div className="flex items-center gap-2 rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 font-mono text-xs text-white shadow-lg backdrop-blur-md">
+      <span className="text-sky-300">PT</span>
+      <span>
+        {samples} <span className="text-white/50">mẫu</span>
+      </span>
+      <span className="text-white/40">·</span>
+      <span className="text-white/70">{PT_STATUS[status] ?? status}</span>
+    </div>
+  );
+}
 
 export const Route = createFileRoute("/")({
   ssr: false,
@@ -32,9 +58,12 @@ function Game() {
           <World />
         </Suspense>
       </Canvas>
-      <div className="pointer-events-none absolute left-4 top-4 z-10 flex items-center gap-2 rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 font-mono text-xs text-white shadow-lg backdrop-blur-md">
-        <span className="text-emerald-300">FPS</span>
-        <span ref={fpsDisplayRef}>--</span>
+      <div className="pointer-events-none absolute left-4 top-4 z-10 flex flex-col items-start gap-2">
+        <div className="flex items-center gap-2 rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 font-mono text-xs text-white shadow-lg backdrop-blur-md">
+          <span className="text-emerald-300">FPS</span>
+          <span ref={fpsDisplayRef}>--</span>
+        </div>
+        <PtSamplesBadge />
       </div>
       <div aria-hidden="true" className="pointer-events-none absolute left-1/2 top-1/2 flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center text-white/90 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
         <span className="absolute h-3 w-px bg-white/90" />
