@@ -3,7 +3,9 @@ import { useFrame, useThree } from "@react-three/fiber";
 import { MeshReflectorMaterial, PointerLockControls, Sky, Stars } from "@react-three/drei";
 import { EffectComposer, Bloom, N8AO, DepthOfField, GodRays, ChromaticAberration, Vignette, Noise, ToneMapping, HueSaturation, BrightnessContrast } from "@react-three/postprocessing";
 import { BlendFunction, ToneMappingMode } from "postprocessing";
+import { GradientEquirectTexture } from "three-gpu-pathtracer";
 import * as THREE from "three";
+import { PathTracingController } from "./PathTracingController";
 import { useGame } from "./settings";
 import { buildTerrainChunks } from "./voxel-mesher";
 
@@ -88,7 +90,7 @@ const U = {
   leaf: { uTime: { value: 0 }, uWind: { value: 0 } },
 };
 
-const Terrain = memo(function Terrain() {
+const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean }) {
   const { blocks, trunks, leaves, grass } = useMemo(() => {
     const blocks: [number, number, number, THREE.Color][] = [], trunks: number[][] = [], leaves: number[][] = [], grass: number[][] = [];
     for (let x = 0; x < SIZE; x++) for (let z = 0; z < SIZE; z++) {
@@ -115,8 +117,14 @@ const Terrain = memo(function Terrain() {
   const tex = useMemo(noiseTex, []);
   const boxGeo = useMemo(() => new THREE.BoxGeometry(), []);
   const tRef = useRef<THREE.InstancedMesh>(null), lRef = useRef<THREE.InstancedMesh>(null), gRef = useRef<THREE.InstancedMesh>(null);
-  const leafMat = useMemo(() => sway(new THREE.MeshStandardMaterial({ color: "#3f8a2c", map: tex, roughness: 0.92 }), U.leaf), [tex]);
-  const grassMat = useMemo(() => sway(new THREE.MeshStandardMaterial({ color: "#6cbf3f", roughness: 0.95 }), U.grass), []);
+  const leafMat = useMemo(() => {
+    const material = new THREE.MeshStandardMaterial({ color: "#3f8a2c", map: tex, roughness: 0.92 });
+    return pathTracing ? material : sway(material, U.leaf);
+  }, [tex, pathTracing]);
+  const grassMat = useMemo(() => {
+    const material = new THREE.MeshStandardMaterial({ color: "#6cbf3f", roughness: 0.95, side: THREE.DoubleSide });
+    return pathTracing ? material : sway(material, U.grass);
+  }, [pathTracing]);
   useEffect(() => {
     const m = new THREE.Matrix4();
     trunks.forEach(([x, y, z], i) => { m.makeTranslation(x!, y!, z!); tRef.current!.setMatrixAt(i, m); }); tRef.current!.instanceMatrix.needsUpdate = true;
@@ -129,9 +137,9 @@ const Terrain = memo(function Terrain() {
   const crossGeo = useMemo(() => {
     const a = new THREE.PlaneGeometry(1, 1), b = new THREE.PlaneGeometry(1, 1); b.rotateY(Math.PI / 2);
     const g = new THREE.BufferGeometry(); const pos = [...a.attributes["position"]!.array, ...b.attributes["position"]!.array];
-    const nor = [...a.attributes["normal"]!.array, ...b.attributes["normal"]!.array].map((_, i) => (i % 3 === 1 ? 1 : 0));
+    const nor = [...a.attributes["normal"]!.array, ...b.attributes["normal"]!.array];
     g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
-    g.setIndex([0, 2, 1, 2, 3, 1, 4, 6, 5, 6, 7, 5, 0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]); return g;
+    g.setIndex([0, 2, 1, 2, 3, 1, 4, 6, 5, 6, 7, 5]); return g;
   }, []);
   return (
     <group>
@@ -282,12 +290,37 @@ export function World() {
   const flyU = useMemo(() => ({ uTime: { value: 0 }, uVis: { value: 1 } }), []);
   const waterMaps = useMemo(createWaterMaps, []);
   const waterNormalScale = useMemo(() => new THREE.Vector2(4, 4), []);
+  const pathWaterNormalScale = useMemo(() => new THREE.Vector2(0.8, 0.8), []);
+  const pathEnvironment = useMemo(() => new GradientEquirectTexture(64), []);
   const waterTextureTick = useRef(0);
 
   useEffect(() => () => {
     waterMaps.normal.texture.dispose();
     waterMaps.distortion.texture.dispose();
-  }, [waterMaps]);
+    pathEnvironment.dispose();
+  }, [pathEnvironment, waterMaps]);
+
+  useEffect(() => {
+    if (!s.pathTracing) {
+      if (scene.environment === pathEnvironment) scene.environment = null;
+      scene.environmentIntensity = 1;
+      return;
+    }
+    scene.environment = pathEnvironment;
+    scene.environmentIntensity = Math.max(0.15, s.ambient) * 0.9;
+    return () => {
+      if (scene.environment === pathEnvironment) scene.environment = null;
+      scene.environmentIntensity = 1;
+    };
+  }, [pathEnvironment, s.ambient, s.pathTracing, scene]);
+
+  useEffect(() => {
+    if (!s.pathTracing) return;
+    pathEnvironment.topColor.copy(sky).multiplyScalar(1.1);
+    pathEnvironment.bottomColor.set("#38463c").lerp(sky, 0.16);
+    pathEnvironment.exponent = 1.25;
+    pathEnvironment.update();
+  }, [pathEnvironment, s.pathTracing, sky]);
 
   const partCount = s.weather === "clear" ? 0 : Math.floor(2500 * s.particleDensity);
   const partGeo = useMemo(() => {
@@ -309,14 +342,14 @@ export function World() {
 
   useFrame((_, dRaw) => {
     const dt = Math.min(dRaw, 0.05); clock.current += dt; const t = clock.current; const g = useGame.getState();
-    if (g.water) {
+    if (g.water && !g.pathTracing) {
       waterTextureTick.current += dt;
       if (waterTextureTick.current >= 1 / 24) {
         waterTextureTick.current %= 1 / 24;
         updateWaterMaps(waterMaps, t, g.windStrength);
       }
     }
-    if (g.daySpeed > 0) {
+    if (!g.pathTracing && g.daySpeed > 0) {
       timeUpdate.current += dt;
       if (timeUpdate.current >= 1 / 20) {
         g.set({ time: (g.time + timeUpdate.current * g.daySpeed) % 24 });
@@ -326,10 +359,13 @@ export function World() {
     if (waterRef.current) {
       const geometry = waterRef.current.geometry;
       const position = geometry.attributes["position"] as THREE.BufferAttribute;
-      const baseline = geometry.userData["baseline"] as Float32Array | undefined;
-      if (!baseline) geometry.userData["baseline"] = Float32Array.from(position.array as ArrayLike<number>);
-      else {
-        const phase = t * (1.1 + g.windStrength * 0.5);
+      let baseline = geometry.userData["baseline"] as Float32Array | undefined;
+      if (!baseline) {
+        baseline = Float32Array.from(position.array as ArrayLike<number>);
+        geometry.userData["baseline"] = baseline;
+      }
+      if (!(g.pathTracing && geometry.userData["pathTraceWaves"])) {
+        const phase = g.pathTracing ? t * 0.8 : t * (1.1 + g.windStrength * 0.5);
         for (let i = 0; i < position.count; i++) {
           const x = baseline[i * 3]!;
           const z = -baseline[i * 3 + 1]!;
@@ -344,6 +380,7 @@ export function World() {
         }
         position.needsUpdate = true;
         geometry.computeVertexNormals();
+        if (g.pathTracing) geometry.userData["pathTraceWaves"] = true;
       }
     }
     const day = sunDir.y > 0; const lightDir = day ? sunDir : sunDir.clone().negate();
@@ -355,12 +392,15 @@ export function World() {
       sun.current.castShadow = g.shadows; sun.current.shadow.radius = g.shadowSoftness; sun.current.shadow.blurSamples = 8;
     }
     if (hemi.current) { hemi.current.intensity = g.ambient * (0.25 + 0.75 * THREE.MathUtils.smoothstep(sunDir.y, -0.2, 0.2)) * g.exposure + flash.current * 3; hemi.current.color.copy(sky); }
-    if (g.weather === "storm" && g.lightning && Math.random() < dt * 0.35) flash.current = 1;
-    flash.current *= Math.exp(-7 * dt); if (flashL.current) flashL.current.intensity = flash.current * 400;
+    if (!g.pathTracing && g.weather === "storm" && g.lightning && Math.random() < dt * 0.35) flash.current = 1;
+    if (g.pathTracing) flash.current = 0;
+    else flash.current *= Math.exp(-7 * dt);
+    if (flashL.current) flashL.current.intensity = flash.current * 400;
     const nightF = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
-    torchLights.current.forEach((l, i) => { if (l) l.intensity = (6 + 10 * nightF) * (1 - g.torchFlicker * 0.5 + g.torchFlicker * 0.5 * Math.sin(t * 13 + i * 7) * Math.sin(t * 7.3 + i)) * g.exposure; });
+    const torchFlicker = g.pathTracing ? 0 : g.torchFlicker;
+    torchLights.current.forEach((l, i) => { if (l) l.intensity = (6 + 10 * nightF) * (1 - torchFlicker * 0.5 + torchFlicker * 0.5 * Math.sin(t * 13 + i * 7) * Math.sin(t * 7.3 + i)) * g.exposure; });
     U.grass.uTime.value = U.leaf.uTime.value = t;
-    const wind = g.windStrength * (g.weather === "storm" ? 2 : 1);
+    const wind = g.pathTracing ? 0 : g.windStrength * (g.weather === "storm" ? 2 : 1);
     U.grass.uWind.value = g.grassAnim ? wind : 0; U.leaf.uWind.value = g.leafAnim ? wind * 0.4 : 0;
     cloudU.uTime.value = t; cloudU.uSpeed.value = g.cloudSpeed * (1 + wind * 0.5); cloudU.uDensity.value = Math.min(1, g.cloudDensity + (g.weather === "clear" ? 0 : 0.35));
     cloudU.uBright.value = g.cloudBrightness * (0.15 + 0.85 * THREE.MathUtils.smoothstep(sunDir.y, -0.15, 0.2)) * (g.weather === "storm" ? 0.45 : 1) + flash.current;
@@ -373,7 +413,7 @@ export function World() {
     scene.background = sky;
   });
 
-  const precip = s.weather !== "clear" && partCount > 0;
+  const precip = !s.pathTracing && s.weather !== "clear" && partCount > 0;
   const showGod = s.godrays && sunMesh && sunDir.y > 0.02;
   const cloudPlanes: { position: [number, number, number]; rotation: number }[] = [
     { position: [0, s.cloudHeight + 15, -105], rotation: 0 },
@@ -384,69 +424,94 @@ export function World() {
   return (
     <>
       <FirstPersonMovement />
-      {sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.88} turbidity={s.weather === "clear" ? 2 : 12} distance={4000} />}
-      {s.stars && <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />}
+      {!s.pathTracing && sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.88} turbidity={s.weather === "clear" ? 2 : 12} distance={4000} />}
+      {!s.pathTracing && s.stars && <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />}
       <mesh ref={setSunMesh} position={sunDir.clone().multiplyScalar(220)}>
-        <sphereGeometry args={[8, 16, 16]} /><meshBasicMaterial color={[3, 2.6, 1.8]} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />
+        <sphereGeometry args={[8, 16, 16]} />
+        {s.pathTracing
+          ? <meshStandardMaterial color={[3, 2.6, 1.8]} emissive="#fff1c2" emissiveIntensity={2.5} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />
+          : <meshBasicMaterial color={[3, 2.6, 1.8]} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />}
       </mesh>
       <mesh position={sunDir.clone().multiplyScalar(-220)}>
-        <sphereGeometry args={[5, 16, 16]} /><meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />
+        <sphereGeometry args={[5, 16, 16]} />
+        {s.pathTracing
+          ? <meshStandardMaterial color={[1.4, 1.5, 1.8]} emissive="#8ea9dc" emissiveIntensity={0.6} fog={false} />
+          : <meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />}
       </mesh>
-      {s.fog && <fogExp2 attach="fog" args={["#ffffff", s.fogDensity]} />}
+      {!s.pathTracing && s.fog && <fogExp2 attach="fog" args={["#ffffff", s.fogDensity]} />}
       <hemisphereLight ref={hemi} groundColor="#3a3020" />
       <directionalLight ref={sun} castShadow shadow-bias={-0.0005} shadow-normalBias={0.05} shadow-camera-near={1} shadow-camera-far={200} />
       <pointLight ref={flashL} position={[10, 60, -10]} color="#cfd8ff" distance={0} decay={1} intensity={0} />
-      <Terrain />
+      <Terrain pathTracing={s.pathTracing} />
       {s.water && (
         <mesh ref={waterRef} position={[0, WATER + 0.08, 0]} rotation-x={-Math.PI / 2} receiveShadow>
           <planeGeometry args={[SIZE, SIZE, s.waterSegments, s.waterSegments]} />
-          <MeshReflectorMaterial
-            mirror={Math.min(s.reflection, 0.6)}
-            resolution={s.waterResolution}
-            blur={[48, 18]}
-            mixBlur={0.3}
-            mixStrength={Math.min(s.reflection * 0.8, 1.2)}
-            depthScale={0.22}
-            minDepthThreshold={0.2}
-            maxDepthThreshold={1.1}
-            roughness={0.08 + s.waterOpacity * 0.14}
-            metalness={0.2}
-            normalMap={waterMaps.normal.texture}
-            normalScale={waterNormalScale}
-            distortionMap={waterMaps.distortion.texture}
-            distortion={0.02}
-            color={s.waterColor}
-            transparent
-            opacity={s.waterOpacity}
-          />
+          {s.pathTracing ? (
+            <meshPhysicalMaterial
+              color={s.waterColor}
+              roughness={THREE.MathUtils.clamp(0.32 - s.reflection * 0.12 + (1 - s.waterOpacity) * 0.15, 0.035, 0.8)}
+              metalness={0.02}
+              clearcoat={THREE.MathUtils.clamp(0.35 + s.reflection * 0.35, 0, 1)}
+              clearcoatRoughness={THREE.MathUtils.clamp(0.08 + (1 - s.waterOpacity) * 0.25, 0.03, 0.5)}
+              normalMap={waterMaps.normal.texture}
+              normalScale={pathWaterNormalScale}
+            />
+          ) : (
+            <MeshReflectorMaterial
+              mirror={Math.min(s.reflection, 0.6)}
+              resolution={s.waterResolution}
+              blur={[48, 18]}
+              mixBlur={0.3}
+              mixStrength={Math.min(s.reflection * 0.8, 1.2)}
+              depthScale={0.22}
+              minDepthThreshold={0.2}
+              maxDepthThreshold={1.1}
+              roughness={0.08 + s.waterOpacity * 0.14}
+              metalness={0.2}
+              normalMap={waterMaps.normal.texture}
+              normalScale={waterNormalScale}
+              distortionMap={waterMaps.distortion.texture}
+              distortion={0.02}
+              color={s.waterColor}
+              transparent
+              opacity={s.waterOpacity}
+            />
+          )}
         </mesh>
       )}
-      {s.clouds && cloudPlanes.map(({ position, rotation }, index) => (
+      {!s.pathTracing && s.clouds && cloudPlanes.map(({ position, rotation }, index) => (
         <mesh key={index} position={position} rotation-y={rotation}>
           <planeGeometry args={[320, 80]} />
           <shaderMaterial vertexShader="varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }" fragmentShader={cloudFrag} uniforms={cloudU} transparent depthWrite={false} side={THREE.DoubleSide} />
         </mesh>
       ))}
       {precip && <points geometry={partGeo}><shaderMaterial vertexShader={partVert} fragmentShader={partFrag} uniforms={partU} transparent depthWrite={false} /></points>}
-      {s.fireflies && <points geometry={flyGeo}><shaderMaterial vertexShader={flyVert} fragmentShader={flyFrag} uniforms={flyU} transparent depthWrite={false} blending={THREE.AdditiveBlending} /></points>}
+      {!s.pathTracing && s.fireflies && <points geometry={flyGeo}><shaderMaterial vertexShader={flyVert} fragmentShader={flyFrag} uniforms={flyU} transparent depthWrite={false} blending={THREE.AdditiveBlending} /></points>}
       {s.torches && TORCHES.map(([x, z], i) => { const y = Math.max(height(x, z), WATER) + 1; return (
         <group key={i} position={[x, y, z]}>
-          <mesh position={[0, 0.1, 0]} castShadow><boxGeometry args={[0.15, 0.8, 0.15]} /><meshLambertMaterial color="#6b4a2b" /></mesh>
-          <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.2, 0.2, 0.2]} /><meshBasicMaterial color={[4, 2, 0.6]} /></mesh>
+          <mesh position={[0, 0.1, 0]} castShadow><boxGeometry args={[0.15, 0.8, 0.15]} /><meshStandardMaterial color="#6b4a2b" /></mesh>
+          <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.2, 0.2, 0.2]} />
+            {s.pathTracing
+              ? <meshStandardMaterial color={[4, 2, 0.6]} emissive="#ff9a38" emissiveIntensity={3} />
+              : <meshBasicMaterial color={[4, 2, 0.6]} />}
+          </mesh>
           <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ffa040" distance={14} decay={1.6} />
         </group>); })}
-      <EffectComposer autoClear={false} multisampling={s.dpr >= 1.5 ? 4 : 0} enableNormalPass={s.ao}>
-        <>{s.ao && <N8AO aoRadius={0.9} intensity={s.aoIntensity} distanceFalloff={1} />}</>
-        <>{showGod && sunMesh && <GodRays sun={sunMesh} samples={40} density={0.96} decay={0.93} weight={0.4} exposure={0.5} blur />}</>
-        <>{s.dof && <DepthOfField focusDistance={s.dofFocus} focalLength={0.03} bokehScale={4} />}</>
-        <>{s.bloom && <Bloom intensity={s.bloomIntensity} luminanceThreshold={0.85} mipmapBlur />}</>
-        <>{s.chroma && <ChromaticAberration offset={new THREE.Vector2(s.chromaAmount, s.chromaAmount)} radialModulation={false} modulationOffset={0} />}</>
-        <HueSaturation hue={s.hue} saturation={s.saturation} />
-        <BrightnessContrast contrast={s.contrast} />
-        <ToneMapping mode={s.tonemap ? ToneMappingMode.ACES_FILMIC : ToneMappingMode.LINEAR} />
-        <>{s.vignette && <Vignette darkness={s.vignetteAmount} offset={0.3} />}</>
-        <>{s.grain && <Noise opacity={s.grainAmount} blendFunction={BlendFunction.OVERLAY} />}</>
-      </EffectComposer>
+      {!s.pathTracing && (
+        <EffectComposer autoClear={false} multisampling={s.dpr >= 1.5 ? 4 : 0} enableNormalPass={s.ao}>
+          <>{s.ao && <N8AO aoRadius={0.9} intensity={s.aoIntensity} distanceFalloff={1} />}</>
+          <>{showGod && sunMesh && <GodRays sun={sunMesh} samples={40} density={0.96} decay={0.93} weight={0.4} exposure={0.5} blur />}</>
+          <>{s.dof && <DepthOfField focusDistance={s.dofFocus} focalLength={0.03} bokehScale={4} />}</>
+          <>{s.bloom && <Bloom intensity={s.bloomIntensity} luminanceThreshold={0.85} mipmapBlur />}</>
+          <>{s.chroma && <ChromaticAberration offset={new THREE.Vector2(s.chromaAmount, s.chromaAmount)} radialModulation={false} modulationOffset={0} />}</>
+          <HueSaturation hue={s.hue} saturation={s.saturation} />
+          <BrightnessContrast contrast={s.contrast} />
+          <ToneMapping mode={s.tonemap ? ToneMappingMode.ACES_FILMIC : ToneMappingMode.LINEAR} />
+          <>{s.vignette && <Vignette darkness={s.vignetteAmount} offset={0.3} />}</>
+          <>{s.grain && <Noise opacity={s.grainAmount} blendFunction={BlendFunction.OVERLAY} />}</>
+        </EffectComposer>
+      )}
+      {s.pathTracing && <PathTracingController />}
     </>
   );
 }

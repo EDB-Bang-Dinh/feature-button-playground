@@ -9,10 +9,10 @@ export const Route = createFileRoute("/")({
   ssr: false,
   head: () => ({
     meta: [
-      { title: "Voxel Shader — Thế giới khối với shader chân thực" },
-      { name: "description", content: "Thế giới voxel với ánh sáng động, nước, mây, thời tiết và bảng chỉnh từng hiệu ứng shader." },
-      { property: "og:title", content: "Voxel Shader — Thế giới khối với shader chân thực" },
-      { property: "og:description", content: "Chỉnh từng hiệu ứng: bóng đổ, nước, mây, thời tiết, bloom, god rays." },
+      { title: "Voxel Shader — Path Tracing thời gian thực" },
+      { name: "description", content: "Thế giới voxel với phản chiếu path tracing đa lần nảy, ánh sáng môi trường và bảng điều khiển shader." },
+      { property: "og:title", content: "Voxel Shader — Path Tracing thời gian thực" },
+      { property: "og:description", content: "Khám phá thế giới voxel với phản chiếu path tracing, ánh sáng môi trường và nước vật lý." },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
