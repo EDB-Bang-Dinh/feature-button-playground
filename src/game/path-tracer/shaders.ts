@@ -47,7 +47,7 @@ float random01() {
   return min(float(gSeed) * (1.0 / 4294967296.0), 0.99999994);
 }
 
-// Radix-`base` Van der Corput: low-discrepancy sequence used for the subpixel
+// Radix base Van der Corput: low-discrepancy sequence used for the subpixel
 // jitter so the noise converges as an even dithered grid instead of clumps.
 float halton(uint p, uint base) {
   float inv = 1.0 / float(base);
