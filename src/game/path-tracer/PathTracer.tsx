@@ -10,24 +10,6 @@ const SAMPLES_PER_FRAME = 2;
 // Once converged, only water scenes keep tracing; a single sample per frame keeps
 // the waves moving without paying the full per-frame cost.
 const SAMPLES_WHEN_CONVERGED = 1;
-// Each sample is a full trace of every pixel, so moving at 12 samples per frame cost
-// about 15 FPS. Two samples per frame keep the frame rate high while the reprojected
-// history fills in the remaining detail.
-const SAMPLES_WHILE_MOVING = 2;
-// Bounces while the camera moves. Two bounces left reflections of the terrain
-// without indirect light, which read as black mirrors during orbiting.
-const MOVING_BOUNCES = 3;
-const MIN_DISPLAY_SAMPLES = 16;
-// Never drop the accumulation below this weight while the camera moves: the
-// buffer keeps its converged content and only adapts, so a mouse move shows a
-// clean image instead of a single noisy sample (the old "sample = 0" speckle).
-const ACCUM_FLOOR = 8;
-// While moving, the reprojected history is folded into each frame at this weight
-// (in "fresh-sample" units). The per-frame samples themselves are averaged with
-// w_k = 1/(MOTION_HISTORY + k + 1) so they contribute EQUALLY — a constant EMA
-// weights them geometrically and throws most of them away, which is what left the
-// rotating image grainy.
-const MOTION_HISTORY = 12;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.12;
@@ -297,7 +279,26 @@ class VoxelPathTracer {
     }
 
     const interacting = cameraMoved || this.settledSeconds < CAMERA_SETTLE_SECONDS;
-    this.interacting = interacting;
+    if (interacting) {
+      this.interacting = true;
+      const state = useGame.getState();
+      if (state.pathTracingStatus !== "settling") state.setPathTracingStatus("settling");
+
+      // Reprojecting old path-traced pixels during camera motion caused trails,
+      // noise and large smeared patches. Keep the current raster view on screen
+      // until the camera settles, then trace a fresh image from that view.
+      gl.setRenderTarget(null);
+      gl.render(scene, camera);
+      return "settling";
+    }
+
+    if (this.interacting) {
+      this.interacting = false;
+      this.clearSamples();
+    }
+    const state = useGame.getState();
+    if (state.pathTracingStatus !== "active") state.setPathTracingStatus("active");
+
     // Constant render size while path tracing: the accumulation buffers must not
     // be reallocated mid-session, otherwise their converged content is dropped
     // and the next frames fall back to a single noisy sample.
@@ -305,23 +306,16 @@ class VoxelPathTracer {
     this.ensureTargets(width, depth);
 
     this.maxSamples = settings.ptMaxSamples;
-    const bounces = interacting ? Math.min(settings.ptMaxBounces, MOVING_BOUNCES) : settings.ptMaxBounces;
-    // A bounce-count change (moving uses fewer bounces) does not reset the
-    // accumulation: the temporal blend already keeps the converged image, so we
-    // only remember the new value for the next trace.
+    const bounces = settings.ptMaxBounces;
     this.bouncesEffective = bounces;
 
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
     const converged = this.samples >= this.maxSamples;
-    const samplesThisFrame = interacting
-      ? SAMPLES_WHILE_MOVING
-      : converged
-        ? SAMPLES_WHEN_CONVERGED
-        : SAMPLES_PER_FRAME;
+    const samplesThisFrame = converged ? SAMPLES_WHEN_CONVERGED : SAMPLES_PER_FRAME;
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
-    for (let i = 0; i < samplesThisFrame && (this.samples < this.maxSamples || settings.water); i++) this.traceSample(gl, i);
+    for (let i = 0; i < samplesThisFrame && (this.samples < this.maxSamples || settings.water); i++) this.traceSample(gl);
 
     this.present(gl, camera, settings);
     return interacting ? "settling" : "active";
@@ -329,17 +323,23 @@ class VoxelPathTracer {
 
   private reset() {
     this.settledSeconds = 0;
+    this.clearSamples(true);
+  }
+
+  private clearSamples(force = false) {
+    if (this.samples === 0) {
+      if (force) this.reportSamples(true);
+      return;
+    }
     this.samples = 0;
     this.reportSamples(true);
   }
 
-  // Camera moved: cap the accumulation weight back down to the floor so new
-  // samples blend in fast enough to track the moving view, while keeping the
-  // converged buffer as the base. This is what prevents both the single-sample
-  // speckle (old sample=0 reset) and a frozen/stale frame while orbiting.
+  // A camera move invalidates the old view; restart only after the raster preview
+  // has remained still long enough to avoid carrying stale pixels into the trace.
   private softReset() {
     this.settledSeconds = 0;
-    this.samples = ACCUM_FLOOR;
+    this.clearSamples();
   }
 
   dispose() {
@@ -465,26 +465,15 @@ class VoxelPathTracer {
     gl.render(this.gbufScene, this.quadCamera);
   }
 
-  private traceSample(gl: THREE.WebGLRenderer, frameIndex: number) {
+  private traceSample(gl: THREE.WebGLRenderer) {
     const read = this.targets[this.current]!;
     const write = this.targets[1 - this.current]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.samples;
-    if (this.interacting && this.samples > 0) {
-      // Within this frame every fresh sample has equal weight 1/(H + k + 1), with
-      // the reprojected history folded in at weight H. Reprojection is applied
-      // ONLY to the first sample (that is the real previous-frame buffer); later
-      // samples read this frame's own accumulator, which already lives in the
-      // current view — reprojecting it again would shift it every sample and
-      // produce the smeared grain we saw.
-      this.traceUniforms.uBlend.value = 1 / (MOTION_HISTORY + frameIndex + 1);
-      this.traceUniforms.uReproject.value = frameIndex === 0 ? 1 : 0;
-    } else {
-      // Fresh buffer (seed with the first sample) or settled: plain same-pixel
-      // accumulation so sub-pixel jitter converges to a crisp image.
-      this.traceUniforms.uBlend.value = 1 / (this.samples + 1);
-      this.traceUniforms.uReproject.value = 0;
-    }
+    // Motion is shown with the raster renderer, so this accumulation always
+    // belongs to one settled camera view and never needs temporal reprojection.
+    this.traceUniforms.uBlend.value = 1 / (this.samples + 1);
+    this.traceUniforms.uReproject.value = 0;
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
