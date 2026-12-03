@@ -761,13 +761,14 @@ vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSi
     }
   }
   vec3 avg = sum / max(weightSum, 1e-4);
-  // Keep the centre pixel's luminance (edges, highlights and detail stay sharp)
-  // but take the chroma from the edge-weighted neighbourhood average. Isolated
-  // per-pixel speckle is almost entirely chroma noise, so this removes the
-  // coloured dots while a solid coloured surface (torch glow, redstone) keeps
-  // its hue because all its neighbours share it.
-  vec3 chroma = avg - vec3(luma(avg));
-  return max(vec3(centerL) + chroma, vec3(0.0));
+  // Coloured per-pixel speckle is mainly chroma noise. Keep the centre pixel's
+  // luminance so edges/highlights stay sharp, but take chroma from the smooth
+  // edge-weighted neighbourhood. Right after a (re)start the image is very noisy,
+  // so blend toward the fully averaged colour to clean the luminance grain too;
+  // as samples accumulate settle on the detail-preserving chroma version.
+  vec3 chromaPreserved = max(vec3(centerL) + (avg - vec3(luma(avg))), vec3(0.0));
+  float smoothAll = clamp(1.0 - uSamples / 32.0, 0.0, 1.0);
+  return mix(chromaPreserved, avg, smoothAll);
 }
 
 void main() {
@@ -778,9 +779,10 @@ void main() {
     ivec2 p = ivec2(floor(vUv * uAccumSize));
     // Converge factor: 0 right after a (re)start, 1 when the view is settled.
     float f = clamp(uSamples / 96.0, 0.0, 1.0);
-    // Always keep some spatial cleanup (radius never reaches 0) so residual chroma
-    // grain is averaged away even at full convergence; widen it while noisy.
-    int radius = uSamples < 24.0 ? 3 : uSamples < 96.0 ? 2 : 1;
+    // Always keep a light spatial cleanup (radius never reaches 0) so residual
+    // chroma grain is averaged away even at full convergence. Kept to 2 (5x5)
+    // while noisy so the smoothing is smooth, never blocky.
+    int radius = uSamples < 24.0 ? 2 : 1;
     // Loose filters while noisy (average freely across neighbours), tightening as
     // the image converges so edges stay crisp once there is little noise to hide.
     float normalSigma = mix(0.7, 0.14, f);
@@ -843,24 +845,17 @@ void main() {
   }
 
   // God rays: march from the pixel toward the sun, accumulating bright taps.
-  // A per-pixel dither offset plus more, weight-normalised steps turns the
-  // discrete march into fine noise instead of static radial spokes, so the
-  // shafts read as smooth instead of "broken".
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    const int RAY_STEPS = 32;
-    vec2 delta = (uSunScreen - vUv) / float(RAY_STEPS);
-    float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-    vec2 uv = vUv + delta * dither;
+    vec2 delta = (uSunScreen - vUv) / 16.0;
+    vec2 uv = vUv;
     float illum = 1.0;
-    float wsum = 0.0;
-    for (int i = 0; i < RAY_STEPS; i++) {
+    for (int i = 0; i < 16; i++) {
       uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) rays += brightPass(uv) * illum;
-      wsum += illum;
-      illum *= 0.92;
+      illum *= 0.88;
     }
-    rays /= max(wsum, 1e-3) * 1.6;
+    rays /= 16.0;
   }
 
   // Lens flare: ghost chain through the screen centre + halo + starburst.
