@@ -199,6 +199,7 @@ class VoxelPathTracer {
   private bouncesEffective = -1;
   private lastReported = -1;
   private stateKey = "";
+  private interacting = false;
   private readonly cameraPosition = new THREE.Vector3();
   private readonly cameraQuaternion = new THREE.Quaternion();
   private readonly cameraAnchorPosition = new THREE.Vector3();
@@ -262,6 +263,7 @@ class VoxelPathTracer {
     }
 
     const interacting = cameraMoved || this.settledSeconds < CAMERA_SETTLE_SECONDS;
+    this.interacting = interacting;
     // Constant render size while path tracing: the accumulation buffers must not
     // be reallocated mid-session, otherwise their converged content is dropped
     // and the next frames fall back to a single noisy sample.
@@ -397,7 +399,12 @@ class VoxelPathTracer {
     const write = this.targets[1 - this.current]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.samples;
-    this.traceUniforms.uBlend.value = 1 / (this.samples + 1);
+    // While the camera moves we have no reprojection, so the previous buffer
+    // holds stale content from the old view. A strong blend flushes it within a
+    // frame or two (killing the rotating-ghost streaks) and the wide spatial
+    // denoiser + the extra motion samples keep that fresh image clean. Once
+    // settled, fall back to the slow 1/(n+1) EMA for full convergence.
+    this.traceUniforms.uBlend.value = this.interacting ? 0.5 : 1 / (this.samples + 1);
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
@@ -461,8 +468,11 @@ class VoxelPathTracer {
     pu.uTime.value = performance.now() * 0.001;
     pu.uBloom.value = s.bloom ? 1 : 0;
     pu.uBloomIntensity.value = s.bloomIntensity;
-    pu.uGodrays.value = s.godrays ? 1 : 0;
-    pu.uFlare.value = s.godrays ? 1 : 0;
+    // God rays and lens flare march over bright samples; while the image is still
+    // noisy (camera moving) that turns fireflies into streaky "broken ray" specks,
+    // so hold them until the view settles. Bloom stays on to mask motion noise.
+    pu.uGodrays.value = s.godrays && !this.interacting ? 1 : 0;
+    pu.uFlare.value = s.godrays && !this.interacting ? 1 : 0;
 
     gl.setRenderTarget(null);
     gl.render(this.postScene, this.quadCamera);
