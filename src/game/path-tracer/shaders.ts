@@ -660,3 +660,93 @@ void main() {
   fragColor = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
 }
 `;
+
+// Screen-space post pass over the finished path-traced image: bloom, radial
+// god rays toward the sun and a lens-flare ghost chain. Reads the tonemapped PT
+// result (0..1) so the bright sun/cloud edges drive the glow, matching the BSL
+// look without the raster EffectComposer.
+export const POST_FRAGMENT = /* glsl */ `
+precision highp float;
+uniform sampler2D uPT;
+uniform vec2 uResolution;
+uniform vec2 uSunScreen;
+uniform float uSunVisible;
+uniform float uTime;
+uniform float uBloom;
+uniform float uBloomIntensity;
+uniform float uGodrays;
+uniform float uFlare;
+in vec2 vUv;
+out vec4 fragColor;
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+vec3 brightPass(vec2 uv) {
+  vec3 c = texture(uPT, uv).rgb;
+  float b = smoothstep(0.62, 0.98, luma(c));
+  return c * b;
+}
+
+void main() {
+  float aspect = uResolution.x / max(uResolution.y, 1.0);
+  vec3 base = texture(uPT, vUv).rgb;
+
+  // Bloom: golden-angle spiral blur of the bright pass.
+  vec3 bloom = vec3(0.0);
+  if (uBloom > 0.5) {
+    float bw = 0.0;
+    for (int i = 0; i < 24; i++) {
+      float fi = float(i);
+      float ang = fi * 2.39996323;
+      float r = sqrt((fi + 0.5) / 24.0) * 0.035;
+      vec2 uv = vUv + vec2(cos(ang) * r / aspect, sin(ang) * r);
+      if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) { bloom += brightPass(uv); bw += 1.0; }
+    }
+    bloom /= max(bw, 1.0);
+  }
+
+  // God rays: march from the pixel toward the sun, accumulating bright taps.
+  vec3 rays = vec3(0.0);
+  if (uGodrays > 0.5 && uSunVisible > 0.5) {
+    vec2 delta = (uSunScreen - vUv) / 30.0;
+    vec2 uv = vUv;
+    float illum = 1.0;
+    for (int i = 0; i < 30; i++) {
+      uv -= delta;
+      if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) rays += brightPass(uv) * illum;
+      illum *= 0.93;
+    }
+    rays /= 30.0;
+  }
+
+  // Lens flare: ghost chain through the screen centre + halo + starburst.
+  vec3 flare = vec3(0.0);
+  if (uFlare > 0.5 && uSunVisible > 0.5) {
+    vec2 axis = vec2(0.5) - uSunScreen;
+    for (int i = 0; i < 5; i++) {
+      float k = -0.3 + float(i) * 0.5;
+      vec2 gp = uSunScreen + axis * (1.0 + k);
+      float d = length(vUv - gp);
+      float size = 0.02 + 0.015 * float(i);
+      int m = i - (i / 3) * 3;
+      vec3 col = m == 0 ? vec3(1.0, 0.55, 0.3) : (m == 1 ? vec3(0.4, 0.6, 1.0) : vec3(0.7, 0.95, 0.6));
+      flare += col * (1.0 - smoothstep(0.0, size, d)) * (0.5 / (1.0 + float(i)));
+    }
+    float hd = length(vUv - uSunScreen);
+    flare += vec3(1.0, 0.7, 0.4) * (1.0 - smoothstep(0.0, 0.03, abs(hd - 0.045))) * 0.4;
+    vec2 sd = vUv - uSunScreen;
+    float sa = atan(sd.y, sd.x);
+    float star = pow(max(0.0, cos(sa * 6.0 + uTime * 0.2)), 24.0) * (1.0 - smoothstep(0.0, 0.12, length(sd)));
+    flare += vec3(1.0, 0.8, 0.5) * star * 0.3;
+    flare *= uSunVisible;
+  }
+
+  vec3 col = base;
+  col += bloom * uBloomIntensity * uBloom;
+  col += rays * 1.6 * uGodrays;
+  col += flare * uFlare;
+
+  col = clamp(col, vec3(0.0), vec3(1.0));
+  fragColor = vec4(col, 1.0);
+}
+`;

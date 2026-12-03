@@ -4,7 +4,7 @@ import * as THREE from "three";
 import { useGame, usePTStats, type Settings } from "../settings";
 import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
 import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
-import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT } from "./shaders";
+import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT, POST_FRAGMENT } from "./shaders";
 
 const SAMPLES_PER_FRAME = 2;
 const MIN_DISPLAY_SAMPLES = 16;
@@ -161,13 +161,38 @@ class VoxelPathTracer {
     depthWrite: false,
   });
 
+  private readonly postUniforms = {
+    uPT: { value: null as THREE.Texture | null },
+    uResolution: { value: new THREE.Vector2(1, 1) },
+    uSunScreen: { value: new THREE.Vector2(0.5, 0.5) },
+    uSunVisible: { value: 0 },
+    uTime: { value: 0 },
+    uBloom: { value: 1 },
+    uBloomIntensity: { value: 0.4 },
+    uGodrays: { value: 1 },
+    uFlare: { value: 1 },
+  };
+
+  private readonly post = new THREE.ShaderMaterial({
+    uniforms: this.postUniforms,
+    vertexShader: FULLSCREEN_VERTEX,
+    fragmentShader: POST_FRAGMENT,
+    glslVersion: THREE.GLSL3,
+    depthTest: false,
+    depthWrite: false,
+  });
+
   private readonly quad = new THREE.BufferGeometry();
   private readonly traceScene: THREE.Scene;
   private readonly gbufScene: THREE.Scene;
   private readonly displayScene: THREE.Scene;
+  private readonly postScene: THREE.Scene;
   private readonly quadCamera = new THREE.Camera();
   private targets: THREE.WebGLRenderTarget[] = [];
   private gbuffer: THREE.WebGLRenderTarget | null = null;
+  private sceneTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly sunWorld = new THREE.Vector3();
+  private readonly sunView = new THREE.Vector3();
   private current = 0;
   private samples = 0;
   private maxSamples = 256;
@@ -193,6 +218,7 @@ class VoxelPathTracer {
     this.traceScene = createQuadScene(this.quad, this.trace);
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
     this.displayScene = createQuadScene(this.quad, this.display);
+    this.postScene = createQuadScene(this.quad, this.post);
   }
 
   render(
@@ -254,7 +280,7 @@ class VoxelPathTracer {
     const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 3 : SAMPLES_PER_FRAME;
     for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl);
 
-    this.present(gl, settings);
+    this.present(gl, camera, settings);
     return interacting ? "settling" : "active";
   }
 
@@ -278,11 +304,14 @@ class VoxelPathTracer {
     this.trace.dispose();
     this.gbuf.dispose();
     this.display.dispose();
+    this.post.dispose();
     this.quad.dispose();
     this.targets.forEach((target) => target.dispose());
     this.targets = [];
     this.gbuffer?.dispose();
     this.gbuffer = null;
+    this.sceneTarget?.dispose();
+    this.sceneTarget = null;
   }
 
   private ensureTargets(width: number, depth: number) {
@@ -384,7 +413,21 @@ class VoxelPathTracer {
     }
   }
 
-  private present(gl: THREE.WebGLRenderer, s: Settings) {
+  private ensureSceneTarget(width: number, height: number) {
+    const t = this.sceneTarget;
+    if (t && t.width === width && t.height === height) return;
+    t?.dispose();
+    this.sceneTarget = new THREE.WebGLRenderTarget(width, height, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
+  }
+
+  private present(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, s: Settings) {
     const accumulated = this.targets[this.current]!;
     this.displayUniforms.uAccum.value = accumulated.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
@@ -392,8 +435,37 @@ class VoxelPathTracer {
     this.displayUniforms.uSamples.value = this.samples;
     this.displayUniforms.uExposure.value = s.exposure;
     this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
-    gl.setRenderTarget(null);
+
+    const cssWidth = gl.domElement.width;
+    const cssHeight = gl.domElement.height;
+    this.ensureSceneTarget(cssWidth, cssHeight);
+
+    // Render the tonemapped PT result into an offscreen buffer so the post pass
+    // can read it for bloom / god rays / lens flare.
+    gl.setRenderTarget(this.sceneTarget);
     gl.render(this.displayScene, this.quadCamera);
+
+    // Sun position in screen space (drives god rays + lens flare).
+    const sunDir = sunDirection(s.time);
+    this.sunWorld.copy(camera.position).addScaledVector(sunDir, 500);
+    camera.updateMatrixWorld();
+    camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+    this.sunView.copy(this.sunWorld).applyMatrix4(camera.matrixWorldInverse);
+    const inFront = this.sunView.z < 0;
+    this.sunWorld.project(camera);
+    const pu = this.postUniforms;
+    pu.uPT.value = this.sceneTarget!.texture;
+    pu.uResolution.value.set(cssWidth, cssHeight);
+    pu.uSunScreen.value.set(this.sunWorld.x * 0.5 + 0.5, this.sunWorld.y * 0.5 + 0.5);
+    pu.uSunVisible.value = inFront && sunDir.y > -0.05 ? 1 : 0;
+    pu.uTime.value = performance.now() * 0.001;
+    pu.uBloom.value = s.bloom ? 1 : 0;
+    pu.uBloomIntensity.value = s.bloomIntensity;
+    pu.uGodrays.value = s.godrays ? 1 : 0;
+    pu.uFlare.value = s.godrays ? 1 : 0;
+
+    gl.setRenderTarget(null);
+    gl.render(this.postScene, this.quadCamera);
   }
 }
 
