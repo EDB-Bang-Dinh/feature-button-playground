@@ -7,6 +7,12 @@ import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume"
 import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT, POST_FRAGMENT } from "./shaders";
 
 const SAMPLES_PER_FRAME = 2;
+// Once converged, only water scenes keep tracing; a single sample per frame keeps
+// the waves moving without paying the full per-frame cost.
+const SAMPLES_WHEN_CONVERGED = 1;
+// Bounces while the camera moves. Two bounces left reflections of the terrain
+// without indirect light, which read as black mirrors during orbiting.
+const MOVING_BOUNCES = 3;
 const MIN_DISPLAY_SAMPLES = 16;
 // Never drop the accumulation below this weight while the camera moves: the
 // buffer keeps its converged content and only adapts, so a mouse move shows a
@@ -295,7 +301,7 @@ class VoxelPathTracer {
     this.ensureTargets(width, depth);
 
     this.maxSamples = settings.ptMaxSamples;
-    const bounces = interacting ? Math.min(settings.ptMaxBounces, 2) : settings.ptMaxBounces;
+    const bounces = interacting ? Math.min(settings.ptMaxBounces, MOVING_BOUNCES) : settings.ptMaxBounces;
     // A bounce-count change (moving uses fewer bounces) does not reset the
     // accumulation: the temporal blend already keeps the converged image, so we
     // only remember the new value for the next trace.
@@ -303,7 +309,12 @@ class VoxelPathTracer {
 
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
-    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 6 : SAMPLES_PER_FRAME;
+    const converged = this.samples >= this.maxSamples;
+    const samplesThisFrame = interacting
+      ? SAMPLES_PER_FRAME * 6
+      : converged
+        ? SAMPLES_WHEN_CONVERGED
+        : SAMPLES_PER_FRAME;
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
     for (let i = 0; i < samplesThisFrame && (this.samples < this.maxSamples || settings.water); i++) this.traceSample(gl, i);

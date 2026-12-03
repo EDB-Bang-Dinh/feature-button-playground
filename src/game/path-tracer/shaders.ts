@@ -242,7 +242,7 @@ const int MAX_STEPS = 8;
 const float SAMPLE_CLAMP = 1.5;
 // Water waves animate every frame. A long average would melt the ripples into a
 // blurred still image, so pixels whose primary hit is water keep a short memory.
-const float WATER_MIN_BLEND = 1.0 / 16.0;
+const float WATER_MIN_BLEND = 1.0 / 4.0;
 
 out vec4 fragColor;
 
@@ -378,8 +378,8 @@ float fresnelDielectric(float cosI, float eta) {
 
 vec3 waterAttenuation(vec3 p, vec3 lightDir) {
   if (uWaterOn > 0.5 && p.y < uWaterY) {
-    float depth = max(uWaterY - p.y, 0.0);
-    return exp(-uWaterAbsorb * depth / max(lightDir.y, 0.05));
+    float depth = min(max(uWaterY - p.y, 0.0), 12.0);
+    return exp(-uWaterAbsorb * depth / max(lightDir.y, 0.35));
   }
   return vec3(1.0);
 }
@@ -502,7 +502,7 @@ vec3 tracePath(vec3 origin, vec3 direction, out float primaryT, out bool primary
       primaryT = hit.kind == 0 ? 1e9 : hit.t;
       primaryWater = hit.kind == 2;
     }
-    if (submerged) throughput *= exp(-uWaterAbsorb * min(hit.t, 40.0));
+    if (submerged) throughput *= exp(-uWaterAbsorb * min(hit.t, 16.0));
 
     if (hit.kind == 0) {
       radiance += throughput * (submerged ? uWaterAmbient : skyRadiance(rd));
@@ -763,16 +763,13 @@ void main() {
     ivec2 p = ivec2(floor(vUv * uAccumSize));
     float f = clamp((uSamples + 64.0) / 256.0, 0.0, 1.0);
     float g = clamp((uSamples + 64.0) / 512.0, 0.0, 1.0);
-    int radius = uSamples < 32.0 ? 3 : uSamples < 128.0 ? 2 : uSamples < 384.0 ? 1 : 0;
+    int radius = uSamples < 32.0 ? 2 : uSamples < 128.0 ? 1 : 0;
     float normalSigma = mix(0.05, 0.7, f);
     float depthSigma = mix(0.012, 0.22, f);
     float colorSigma = mix(0.05, 0.9, g);
-    c = fetchAccum(p);
-    int r = radius;
-    if (r <= 0) c = resample();
-    else if (r > 0) { c = denoisePass(c, p, r, normalSigma, depthSigma, colorSigma); }
-    r = min(radius * 2, 3);
-    if (radius > 0) { c = denoisePass(c, p, r, normalSigma, depthSigma, colorSigma); }
+    c = radius > 0
+      ? denoisePass(fetchAccum(p), p, radius, normalSigma, depthSigma, colorSigma)
+      : resample();
   }
 
   if (c.r != c.r || c.g != c.g || c.b != c.b || !(abs(c.r) < 1e8) || !(abs(c.g) < 1e8) || !(abs(c.b) < 1e8)) c = vec3(0.0);
@@ -829,15 +826,15 @@ void main() {
   // God rays: march from the pixel toward the sun, accumulating bright taps.
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 30.0;
+    vec2 delta = (uSunScreen - vUv) / 16.0;
     vec2 uv = vUv;
     float illum = 1.0;
-    for (int i = 0; i < 30; i++) {
-      uv -= delta;
+    for (int i = 0; i < 16; i++) {
+      uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) rays += brightPass(uv) * illum;
-      illum *= 0.93;
+      illum *= 0.88;
     }
-    rays /= 30.0;
+    rays /= 16.0;
   }
 
   // Lens flare: ghost chain through the screen centre + halo + starburst.
