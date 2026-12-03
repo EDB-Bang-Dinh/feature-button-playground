@@ -8,6 +8,10 @@ import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT } fr
 
 const SAMPLES_PER_FRAME = 2;
 const MIN_DISPLAY_SAMPLES = 16;
+// Never drop the accumulation below this weight while the camera moves: the
+// buffer keeps its converged content and only adapts, so a mouse move shows a
+// clean image instead of a single noisy sample (the old "sample = 0" speckle).
+const ACCUM_FLOOR = 12;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.12;
@@ -99,6 +103,7 @@ class VoxelPathTracer {
       uAspect: { value: 1 },
       uRenderSize: { value: new THREE.Vector2(1, 1) },
       uSampleIndex: { value: 0 },
+      uBlend: { value: 1 },
       uMaxBounces: { value: 4 },
       uLightDir: { value: new THREE.Vector3(0, 1, 0) },
       uLightColor: { value: new THREE.Vector3() },
@@ -216,7 +221,7 @@ class VoxelPathTracer {
     if (cameraMoved) {
       this.cameraAnchorPosition.copy(this.cameraPosition);
       this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
-      this.reset();
+      this.softReset();
     } else {
       this.settledSeconds += delta;
     }
@@ -230,25 +235,19 @@ class VoxelPathTracer {
     }
 
     const interacting = cameraMoved || this.settledSeconds < CAMERA_SETTLE_SECONDS;
-    const scale = settings.ptAdaptiveRes && interacting
-      ? Math.min(settings.ptResolutionScale, 0.5)
-      : settings.ptResolutionScale;
-    const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, scale);
+    // Constant render size while path tracing: the accumulation buffers must not
+    // be reallocated mid-session, otherwise their converged content is dropped
+    // and the next frames fall back to a single noisy sample.
+    const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, settings.ptResolutionScale);
     this.ensureTargets(width, depth);
 
     this.maxSamples = settings.ptMaxSamples;
     const bounces = interacting ? Math.min(settings.ptMaxBounces, 2) : settings.ptMaxBounces;
-    if (bounces !== this.bouncesEffective) {
-      this.bouncesEffective = bounces;
-      this.samples = 0;
-    }
+    // A bounce-count change (moving uses fewer bounces) does not reset the
+    // accumulation: the temporal blend already keeps the converged image, so we
+    // only remember the new value for the next trace.
+    this.bouncesEffective = bounces;
 
-    // Always present the path-traced accumulation instead of falling back to the
-    // simplified (sky/cloud/postprocessing-free) raster scene. That raster
-    // preview was the source of the black flash on camera moves and on releasing
-    // pointer lock with ESC, since at night it is almost pure black. While the
-    // user is interacting we still drop to reduced resolution/bounces, but take
-    // extra samples per frame so the moving view stays bright and stable.
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
     const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 2 : SAMPLES_PER_FRAME;
@@ -262,6 +261,15 @@ class VoxelPathTracer {
     this.settledSeconds = 0;
     this.samples = 0;
     this.reportSamples(true);
+  }
+
+  // Camera moved: cap the accumulation weight back down to the floor so new
+  // samples blend in fast enough to track the moving view, while keeping the
+  // converged buffer as the base. This is what prevents both the single-sample
+  // speckle (old sample=0 reset) and a frozen/stale frame while orbiting.
+  private softReset() {
+    this.settledSeconds = 0;
+    this.samples = ACCUM_FLOOR;
   }
 
   dispose() {
@@ -355,6 +363,7 @@ class VoxelPathTracer {
     const write = this.targets[1 - this.current]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.samples;
+    this.traceUniforms.uBlend.value = 1 / (this.samples + 1);
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;

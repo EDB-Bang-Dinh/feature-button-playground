@@ -24,7 +24,7 @@ export const DEFAULTS: Settings = {
   bloom: true, bloomIntensity: 0.38, ao: true, aoIntensity: 0.65, dof: false, dofFocus: 0.02, godrays: true,
   chroma: false, chromaAmount: 0.0015, vignette: true, vignetteAmount: 0.35, grain: false, grainAmount: 0.15,
   tonemap: true, contrast: 0.08, saturation: 0.16, hue: 0, dpr: 1.5, pathTracing: true,
-  ptResolutionScale: 1, ptMaxSamples: 256, ptMaxBounces: 4, ptDenoiser: true, ptAdaptiveRes: true,
+  ptResolutionScale: 1, ptMaxSamples: 256, ptMaxBounces: 6, ptDenoiser: true, ptAdaptiveRes: true,
 };
 
 export const PRESETS: Record<string, Partial<Settings>> = {
@@ -131,7 +131,6 @@ export const GROUPS: { name: string; ctl: Ctl[] }[] = [
     { k: "ptMaxSamples", label: "Số mẫu tối đa", t: "num", min: 32, max: 1024, step: 32 },
     { k: "ptMaxBounces", label: "Số lần nảy tối đa", t: "num", min: 1, max: 8, step: 1 },
     { k: "ptDenoiser", label: "Bộ khử nhiễu", t: "bool" },
-    { k: "ptAdaptiveRes", label: "Hạ phân giải khi xoay", t: "bool" },
     { k: "bloom", label: "Bloom", t: "bool" },
     { k: "bloomIntensity", label: "Cường độ bloom", t: "num", min: 0, max: 4, step: 0.05 },
     { k: "ao", label: "Ambient Occlusion", t: "bool" },

@@ -181,6 +181,7 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
 export const TRACE_FRAGMENT = COMMON + /* glsl */ `
 uniform sampler2D uPrev;
 uniform int uSampleIndex;
+uniform float uBlend;
 uniform int uMaxBounces;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
@@ -385,6 +386,9 @@ vec3 tracePath(vec3 origin, vec3 direction) {
       bool totalInternal = dot(refracted, refracted) < 1e-8;
       float cosI = abs(dot(rd, n));
       float reflectance = totalInternal ? 1.0 : fresnelDielectric(cosI, eta);
+      // Raise the floor so the lake reads as a mirror of the sky at most angles
+      // (the sunset look) rather than only at grazing incidence.
+      reflectance = 0.06 + 0.94 * reflectance;
       if (totalInternal || random01() < reflectance) {
         // Sparkle: when the rippled normal mirrors the view ray straight into
         // the sun, add a sharp specular glint before casting the reflection.
@@ -395,7 +399,14 @@ vec3 tracePath(vec3 origin, vec3 direction) {
             radiance += throughput * uLightColor * glint * 6.0;
           }
         }
-        rd = reflect(rd, n);
+        vec3 reflDir = reflect(rd, n);
+        // Broad, stable sun glitter along the reflection so the water shimmers
+        // like the reference instead of flickering per-sample.
+        if (fromAbove) {
+          float sunSpec = pow(max(dot(reflDir, uLightDir), 0.0), 60.0);
+          radiance += throughput * uLightColor * sunSpec * 0.5;
+        }
+        rd = reflDir;
         ro = p + n * SHADOW_EPSILON;
       } else {
         rd = normalize(refracted);
@@ -410,10 +421,12 @@ vec3 tracePath(vec3 origin, vec3 direction) {
 
     radiance += throughput * directDiffuse(p, n, albedo);
 
-    // Russian roulette after the first couple of bounces.
+    // Russian roulette: keep a higher survival floor and start later so colour
+    // from lit surfaces (redstone, torches) carries through more bounces and
+    // bleeds onto neighbours instead of dying at the first dark bounce.
     throughput *= albedo;
-    float survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.04, 1.0);
-    if (bounce > 1 && random01() > survive) break;
+    float survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.15, 1.0);
+    if (bounce > 2 && random01() > survive) break;
     throughput /= survive;
     rd = cosineHemisphere(n);
     ro = p + n * SHADOW_EPSILON;
@@ -433,7 +446,7 @@ void main() {
   vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir));
 
   vec3 previous = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
-  vec3 accumulated = uSampleIndex == 0 ? sampleRadiance : mix(previous, sampleRadiance, 1.0 / float(uSampleIndex + 1));
+  vec3 accumulated = mix(previous, sampleRadiance, uBlend);
   fragColor = vec4(accumulated, 1.0);
 }
 `;
