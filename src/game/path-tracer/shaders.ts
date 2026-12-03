@@ -212,6 +212,16 @@ export const TRACE_FRAGMENT = COMMON + /* glsl */ `
 uniform sampler2D uPrev;
 uniform int uSampleIndex;
 uniform float uBlend;
+// Previous-frame camera basis, used to reproject the accumulated buffer onto the
+// current view so camera motion does not smear stale pixels (no ghost) while the
+// history still smooths the per-frame noise.
+uniform vec3 uPrevCamPos;
+uniform vec3 uPrevCamForward;
+uniform vec3 uPrevCamRight;
+uniform vec3 uPrevCamUp;
+uniform float uPrevTanHalfFov;
+uniform float uPrevAspect;
+uniform float uReproject;
 uniform int uMaxBounces;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
@@ -232,6 +242,24 @@ const int MAX_STEPS = 8;
 const float SAMPLE_CLAMP = 1.5;
 
 out vec4 fragColor;
+
+// Manual bilinear fetch of the accumulation buffer (the targets are NearestFilter
+// float32, so we filter four taps by hand to avoid the OES_texture_float_linear
+// dependency). RGB is the colour, A stores encoded primary distance for the
+// temporal depth-rejection. Edges clamp to the border texel.
+vec4 fetchAccum(sampler2D tex, vec2 uv) {
+  vec2 px = uv * uRenderSize - 0.5;
+  ivec2 i = ivec2(floor(px));
+  vec2 f = fract(px);
+  ivec2 mx = ivec2(uRenderSize) - 1;
+  ivec2 i0 = clamp(i, ivec2(0), mx);
+  ivec2 i1 = clamp(i + ivec2(1), ivec2(0), mx);
+  vec4 a = texelFetch(tex, ivec2(i0.x, i0.y), 0);
+  vec4 b = texelFetch(tex, ivec2(i1.x, i0.y), 0);
+  vec4 c = texelFetch(tex, ivec2(i0.x, i1.y), 0);
+  vec4 d = texelFetch(tex, ivec2(i1.x, i1.y), 0);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 
 // kind: 0 miss, 1 voxel, 2 water surface, 3 torch flame
 struct Hit {
@@ -419,16 +447,19 @@ vec3 clampRadiance(vec3 r) {
   return min(r, vec3(SAMPLE_CLAMP * 3.0));
 }
 
-vec3 tracePath(vec3 origin, vec3 direction) {
+vec3 tracePath(vec3 origin, vec3 direction, out float primaryT) {
   vec3 ro = origin;
   vec3 rd = direction;
   vec3 throughput = vec3(1.0);
   vec3 radiance = vec3(0.0);
   bool submerged = uWaterOn > 0.5 && origin.y < uWaterY;
+  primaryT = 1e9;
 
   for (int bounce = 0; bounce < MAX_STEPS; bounce++) {
     if (bounce >= uMaxBounces) break;
     Hit hit = intersectScene(ro, rd);
+    // First hit defines the primary surface point used for temporal reprojection.
+    if (bounce == 0) primaryT = hit.kind == 0 ? 1e9 : hit.t;
     if (submerged) throughput *= exp(-uWaterAbsorb * min(hit.t, 40.0));
 
     if (hit.kind == 0) {
@@ -510,11 +541,50 @@ void main() {
   vec2 pixel = gl_FragCoord.xy - 0.5 + jitter;
   vec3 dir = rayDirection(pixel);
 
-  vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir));
+  float primaryT;
+  vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir, primaryT));
 
-  vec3 previous = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
+  // Encode the primary distance into the accumulation alpha so next frame can
+  // validate the reprojected history (reject on big depth change = disocclusion).
+  const float DEPTH_RANGE = 400.0;
+  float depthCode = primaryT < 1.0e8 ? min(primaryT, DEPTH_RANGE) / DEPTH_RANGE : 1.0;
+
+  // Temporal reprojection: reconstruct the primary hit's world position and
+  // project it through the PREVIOUS camera to find where that surface was on
+  // screen last frame. Sampling the history there (instead of the same pixel)
+  // keeps the smoothing when the camera moves without smearing stale pixels.
+  // Sky misses get a large distance so the view direction is preserved.
+  vec3 previous;
+  if (uReproject > 0.5) {
+    bool valid = false;
+    float tReproj = primaryT < 1.0e8 ? primaryT : DEPTH_RANGE;
+    vec3 world = uCamPos + dir * tReproj;
+    vec3 rel = world - uPrevCamPos;
+    float z = dot(rel, uPrevCamForward);
+    if (z > 1e-3) {
+      float ndcX = dot(rel, uPrevCamRight) / (z * uPrevTanHalfFov * uPrevAspect);
+      float ndcY = dot(rel, uPrevCamUp) / (z * uPrevTanHalfFov);
+      vec2 uv = vec2(ndcX, ndcY) * 0.5 + 0.5;
+      if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+        vec4 h = fetchAccum(uPrev, uv);
+        // Depth-reject: the reprojected surface must be at ~the same distance as
+        // now. A closer/farther previous sample means an object was revealed or
+        // occluded between frames; using it would ghost, so take the fresh sample.
+        float prevDist = h.a * DEPTH_RANGE;
+        float curDist = depthCode * DEPTH_RANGE;
+        if (abs(prevDist - curDist) <= max(2.0, curDist * 0.05)) {
+          previous = h.rgb;
+          valid = true;
+        }
+      }
+    }
+    if (!valid) previous = sampleRadiance;
+  } else {
+    previous = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
+  }
+
   vec3 accumulated = mix(previous, sampleRadiance, uBlend);
-  fragColor = vec4(accumulated, 1.0);
+  fragColor = vec4(accumulated, depthCode);
 }
 `;
 

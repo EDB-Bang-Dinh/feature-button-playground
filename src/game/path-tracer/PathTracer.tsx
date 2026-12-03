@@ -104,6 +104,13 @@ class VoxelPathTracer {
       uRenderSize: { value: new THREE.Vector2(1, 1) },
       uSampleIndex: { value: 0 },
       uBlend: { value: 1 },
+      uPrevCamPos: { value: new THREE.Vector3() },
+      uPrevCamForward: { value: new THREE.Vector3() },
+      uPrevCamRight: { value: new THREE.Vector3() },
+      uPrevCamUp: { value: new THREE.Vector3() },
+      uPrevTanHalfFov: { value: 1 },
+      uPrevAspect: { value: 1 },
+      uReproject: { value: 0 },
       uMaxBounces: { value: 4 },
       uLightDir: { value: new THREE.Vector3(0, 1, 0) },
       uLightColor: { value: new THREE.Vector3() },
@@ -200,6 +207,14 @@ class VoxelPathTracer {
   private lastReported = -1;
   private stateKey = "";
   private interacting = false;
+  // Previous-frame camera basis for temporal reprojection of the accumulation.
+  private readonly prevCamPos = new THREE.Vector3();
+  private readonly prevCamForward = new THREE.Vector3();
+  private readonly prevCamRight = new THREE.Vector3();
+  private readonly prevCamUp = new THREE.Vector3();
+  private prevTanHalfFov = 1;
+  private prevAspect = 1;
+  private hasPrevCam = false;
   private readonly cameraPosition = new THREE.Vector3();
   private readonly cameraQuaternion = new THREE.Quaternion();
   private readonly cameraAnchorPosition = new THREE.Vector3();
@@ -326,6 +341,8 @@ class VoxelPathTracer {
     this.current = 0;
     this.samples = 0;
     this.bouncesEffective = -1;
+    // New buffers hold garbage; drop the reprojection history until next frame.
+    this.hasPrevCam = false;
   }
 
   private writeUniforms(
@@ -337,14 +354,45 @@ class VoxelPathTracer {
   ) {
     const u = this.traceUniforms;
     const m = camera.matrixWorld;
-    u.uCamPos.value.setFromMatrixPosition(m);
-    u.uCamRight.value.setFromMatrixColumn(m, 0);
-    u.uCamUp.value.setFromMatrixColumn(m, 1);
-    u.uCamForward.value.setFromMatrixColumn(m, 2).negate();
-    u.uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
-    u.uAspect.value = width / depth;
+    const camPos = u.uCamPos.value.setFromMatrixPosition(m);
+    const camRight = u.uCamRight.value.setFromMatrixColumn(m, 0);
+    const camUp = u.uCamUp.value.setFromMatrixColumn(m, 1);
+    const camForward = u.uCamForward.value.setFromMatrixColumn(m, 2).negate();
+    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+    const aspect = width / depth;
+    u.uTanHalfFov.value = tanHalfFov;
+    u.uAspect.value = aspect;
     u.uRenderSize.value.set(width, depth);
     u.uMaxBounces.value = bounces;
+
+    // Reproject against the previous frame's camera only while moving: then the
+    // history is realigned to the new view (no ghost) and can be weighted heavily.
+    // When settled we read this pixel's own history exactly (texelFetch) so the
+    // sub-pixel jitter keeps accumulating into a crisp, anti-aliased image.
+    if (this.hasPrevCam) {
+      u.uPrevCamPos.value.copy(this.prevCamPos);
+      u.uPrevCamForward.value.copy(this.prevCamForward);
+      u.uPrevCamRight.value.copy(this.prevCamRight);
+      u.uPrevCamUp.value.copy(this.prevCamUp);
+      u.uPrevTanHalfFov.value = this.prevTanHalfFov;
+      u.uPrevAspect.value = this.prevAspect;
+      u.uReproject.value = this.interacting ? 1 : 0;
+    } else {
+      u.uPrevCamPos.value.copy(camPos);
+      u.uPrevCamForward.value.copy(camForward);
+      u.uPrevCamRight.value.copy(camRight);
+      u.uPrevCamUp.value.copy(camUp);
+      u.uPrevTanHalfFov.value = tanHalfFov;
+      u.uPrevAspect.value = aspect;
+      u.uReproject.value = 0;
+    }
+    this.prevCamPos.copy(camPos);
+    this.prevCamForward.copy(camForward);
+    this.prevCamRight.copy(camRight);
+    this.prevCamUp.copy(camUp);
+    this.prevTanHalfFov = tanHalfFov;
+    this.prevAspect = aspect;
+    this.hasPrevCam = true;
 
     const sunDir = sunDirection(s.time);
     const day = sunDir.y > 0;
@@ -399,12 +447,12 @@ class VoxelPathTracer {
     const write = this.targets[1 - this.current]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.samples;
-    // While the camera moves we have no reprojection, so the previous buffer
-    // holds stale content from the old view. A strong blend flushes it within a
-    // frame or two (killing the rotating-ghost streaks) and the wide spatial
-    // denoiser + the extra motion samples keep that fresh image clean. Once
-    // settled, fall back to the slow 1/(n+1) EMA for full convergence.
-    this.traceUniforms.uBlend.value = this.interacting ? 0.35 : 1 / (this.samples + 1);
+    // With temporal reprojection the previous buffer is realigned to the new
+    // view, so history stays valid while orbiting. That lets us keep a strong
+    // history weight (0.2 new-sample blend) to smooth the per-frame noise
+    // without smearing ghosts the way the old same-pixel EMA did. Once settled,
+    // fall back to the slow 1/(n+1) EMA for full convergence.
+    this.traceUniforms.uBlend.value = this.interacting ? 0.2 : 1 / (this.samples + 1);
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
