@@ -11,7 +11,7 @@ const MIN_DISPLAY_SAMPLES = 16;
 // Never drop the accumulation below this weight while the camera moves: the
 // buffer keeps its converged content and only adapts, so a mouse move shows a
 // clean image instead of a single noisy sample (the old "sample = 0" speckle).
-const ACCUM_FLOOR = 12;
+const ACCUM_FLOOR = 8;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.12;
@@ -19,7 +19,7 @@ const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
 const SUN_ANGULAR_RADIUS = 0.02;
-const TORCH_COLOR = new THREE.Color(1, 0.62, 0.28);
+const TORCH_COLOR = new THREE.Color(1, 0.45, 0.16);
 const TORCH_POSITIONS = TORCHES.map(
   ([x, z]) => new THREE.Vector3(x, Math.max(height(x, z), WATER) + 1 + TORCH_FLAME_LIFT, z),
 );
@@ -111,6 +111,7 @@ class VoxelPathTracer {
       uSkyHorizon: { value: new THREE.Vector3() },
       uSkyZenith: { value: new THREE.Vector3() },
       uGroundColor: { value: new THREE.Vector3() },
+      uDayFactor: { value: 0.5 },
       uWaterOn: { value: 1 },
       uWaterY: { value: WATER_SURFACE_Y },
       uWaterAbsorb: { value: new THREE.Vector3() },
@@ -250,7 +251,7 @@ class VoxelPathTracer {
 
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
-    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 2 : SAMPLES_PER_FRAME;
+    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 3 : SAMPLES_PER_FRAME;
     for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl);
 
     this.present(gl, settings);
@@ -332,6 +333,7 @@ class VoxelPathTracer {
     setVec3(u.uSkyHorizon.value, sky, s.ambient);
     setVec3(u.uSkyZenith.value, zenith, s.ambient);
     setVec3(u.uGroundColor.value, new THREE.Color(0.12, 0.1, 0.07), s.ambient * (0.3 + 0.7 * brightness));
+    u.uDayFactor.value = THREE.MathUtils.clamp(sunDir.y * 2.0 + 0.2, 0.0, 1.0);
 
     const waterColor = new THREE.Color(s.waterColor);
     const absorbStrength = 0.5 + 1.5 * s.waterOpacity;
@@ -348,8 +350,11 @@ class VoxelPathTracer {
 
     const nightFactor = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
     const torchOn = s.torches ? 1 : 0;
-    setVec3(u.uTorchColor.value, TORCH_COLOR, torchOn * (0.3 + 4.0 * nightFactor) * nightFactor);
-    u.uTorchEmission.value.set(1, 0.6, 0.25).multiplyScalar(torchOn * (0.5 + 6.0 * nightFactor) * nightFactor);
+    // Keep the glow blocks lit even at sunset (not only at night) so their warm
+    // red light bleeds onto the terrain and trees through the path tracer.
+    const glow = torchOn * (0.6 + 1.6 * nightFactor);
+    setVec3(u.uTorchColor.value, TORCH_COLOR, glow);
+    u.uTorchEmission.value.set(1, 0.42, 0.16).multiplyScalar(glow * 5.0);
   }
 
   private renderGuide(gl: THREE.WebGLRenderer) {

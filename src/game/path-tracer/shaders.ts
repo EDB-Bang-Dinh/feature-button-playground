@@ -31,9 +31,11 @@ uniform float uWaveAmp;
 
 const ivec3 GRID = ivec3(${VOXEL_GRID.x}, ${VOXEL_GRID.y}, ${VOXEL_GRID.z});
 const float PI = 3.14159265358979;
-const float TORCH_FLAME_RADIUS = 0.12;
+const float TORCH_FLAME_RADIUS = 0.34;
 const float WATER_HALF_EXTENT = 36.0;
 const float SHADOW_EPSILON = 0.002;
+const float CLOUD_HEIGHT = 90.0;
+const float CLOUD_SCALE = 0.0045;
 const int TORCH_COUNT = 5;
 
 uint gSeed;
@@ -47,6 +49,34 @@ uint pcgHash(uint v) {
 float random01() {
   gSeed = pcgHash(gSeed);
   return min(float(gSeed) * (1.0 / 4294967296.0), 0.99999994);
+}
+
+float hash21(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+
+float noise2(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm2(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 5; i++) {
+    v += a * noise2(p);
+    p = p * 2.03 + vec2(11.3, 7.7);
+    a *= 0.5;
+  }
+  return v;
 }
 
 // Radix base Van der Corput: low-discrepancy sequence used for the subpixel
@@ -189,6 +219,7 @@ uniform float uSunRadius;
 uniform vec3 uSkyHorizon;
 uniform vec3 uSkyZenith;
 uniform vec3 uGroundColor;
+uniform float uDayFactor;
 uniform float uWaterOn;
 uniform float uWaterY;
 uniform vec3 uWaterAbsorb;
@@ -265,9 +296,44 @@ Hit intersectScene(vec3 ro, vec3 rd) {
 
 vec3 skyRadiance(vec3 d) {
   if (d.y < 0.0) return uGroundColor;
-  vec3 c = mix(uSkyHorizon, uSkyZenith, smoothstep(0.0, 0.6, d.y));
-  float sunAmount = max(dot(d, uLightDir), 0.0);
-  c += uLightColor * (0.15 * pow(sunAmount, 8.0) + 2.5 * smoothstep(0.9998, 0.9999, sunAmount));
+  float up = clamp(d.y, 0.0, 1.0);
+
+  // Vertical gradient: warm peach horizon -> pastel lavender zenith.
+  vec3 c = mix(uSkyHorizon, uSkyZenith, pow(up, 0.5));
+
+  // Warm sunset band hugging the horizon, brightest toward the sun azimuth.
+  vec3 sunAz = normalize(vec3(uLightDir.x, 0.0, uLightDir.z) + vec3(1e-4));
+  vec3 dAz = normalize(vec3(d.x, 0.0, d.z) + vec3(1e-4));
+  float toSun = max(dot(dAz, sunAz), 0.0);
+  float band = pow(1.0 - up, 7.0);
+  c += vec3(1.0, 0.5, 0.3) * band * (0.25 + 0.9 * toSun) * uDayFactor;
+
+  // Sun: broad glow plus a crisp disk low in the sky.
+  float sd = max(dot(d, uLightDir), 0.0);
+  c += uLightColor * (0.25 * pow(sd, 10.0) + 1.5 * pow(sd, 350.0));
+  c += uLightColor * smoothstep(0.99985, 0.99995, sd) * 8.0;
+
+  // Faint twilight stars, fading out as the sun rises.
+  float night = 1.0 - uDayFactor;
+  if (night > 0.05) {
+    vec2 sc = d.xz / max(d.y, 0.08) * 90.0;
+    float h = hash21(floor(sc));
+    c += vec3(smoothstep(0.986, 1.0, h)) * night * smoothstep(0.1, 0.5, up) * 0.8;
+  }
+
+  // Soft volumetric-style cloud deck: sunlit rims over shaded lavender bellies.
+  if (d.y > 0.03) {
+    float t = (CLOUD_HEIGHT - uCamPos.y) / d.y;
+    vec2 cp = (uCamPos.xz + d.xz * t) * CLOUD_SCALE + vec2(uTime * 0.01, uTime * 0.004);
+    float cover = smoothstep(0.48, 0.72, fbm2(cp));
+    float rim = smoothstep(0.48, 0.72, fbm2(cp + sunAz.xz * 0.12));
+    vec3 shade = mix(vec3(0.34, 0.32, 0.46), vec3(0.6, 0.5, 0.6), uDayFactor);
+    vec3 lit = vec3(1.0, 0.82, 0.66) * (0.5 + 0.9 * uDayFactor);
+    vec3 cloudCol = mix(shade, lit, clamp(rim + 0.3 * toSun, 0.0, 1.0));
+    float fade = smoothstep(0.03, 0.16, d.y);
+    c = mix(c, cloudCol, cover * fade * 0.92);
+  }
+
   return c;
 }
 
@@ -386,9 +452,10 @@ vec3 tracePath(vec3 origin, vec3 direction) {
       bool totalInternal = dot(refracted, refracted) < 1e-8;
       float cosI = abs(dot(rd, n));
       float reflectance = totalInternal ? 1.0 : fresnelDielectric(cosI, eta);
-      // Raise the floor so the lake reads as a mirror of the sky at most angles
-      // (the sunset look) rather than only at grazing incidence.
-      reflectance = 0.06 + 0.94 * reflectance;
+      // Strong mirror-like base so the lake clearly reflects the sunset sky,
+      // clouds and shoreline (also lowers the per-sample reflect/refract
+      // variance that showed up as black speckle while orbiting).
+      reflectance = 0.22 + 0.78 * reflectance;
       if (totalInternal || random01() < reflectance) {
         // Sparkle: when the rippled normal mirrors the view ray straight into
         // the sun, add a sharp specular glint before casting the reflection.
@@ -396,7 +463,7 @@ vec3 tracePath(vec3 origin, vec3 direction) {
           vec3 hv = normalize(uLightDir - rd);
           float glint = pow(max(dot(n, hv), 0.0), 250.0);
           if (glint > 1e-4 && !occluded(p + n * SHADOW_EPSILON, uLightDir, 1000.0)) {
-            radiance += throughput * uLightColor * glint * 6.0;
+            radiance += throughput * uLightColor * glint * 2.5;
           }
         }
         vec3 reflDir = reflect(rd, n);
@@ -404,7 +471,7 @@ vec3 tracePath(vec3 origin, vec3 direction) {
         // like the reference instead of flickering per-sample.
         if (fromAbove) {
           float sunSpec = pow(max(dot(reflDir, uLightDir), 0.0), 60.0);
-          radiance += throughput * uLightColor * sunSpec * 0.5;
+          radiance += throughput * uLightColor * sunSpec * 0.3;
         }
         rd = reflDir;
         ro = p + n * SHADOW_EPSILON;

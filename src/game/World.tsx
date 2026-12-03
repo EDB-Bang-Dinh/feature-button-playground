@@ -429,12 +429,12 @@ export function World() {
       {s.torches && TORCHES.map(([x, z], i) => { const y = Math.max(height(x, z), WATER) + 1; return (
         <group key={i} position={[x, y, z]}>
           <mesh position={[0, 0.1, 0]} castShadow><boxGeometry args={[0.15, 0.8, 0.15]} /><meshStandardMaterial color="#6b4a2b" /></mesh>
-          <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.2, 0.2, 0.2]} />
+          <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.55, 0.55, 0.55]} />
             {s.pathTracing
-              ? <meshStandardMaterial color={[4, 2, 0.6]} emissive="#ff9a38" emissiveIntensity={3} />
-              : <meshBasicMaterial color={[4, 2, 0.6]} />}
+              ? <meshStandardMaterial color={[4, 1.4, 0.5]} emissive="#ff5a2a" emissiveIntensity={6} />
+              : <meshBasicMaterial color={[4, 1.4, 0.5]} />}
           </mesh>
-          <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ffa040" distance={14} decay={1.6} />
+          <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ff6a30" distance={16} decay={1.6} />
         </group>); })}
       {!s.pathTracing && (
         <EffectComposer autoClear={false} multisampling={s.dpr >= 1.5 ? 4 : 0} enableNormalPass={s.ao}>
