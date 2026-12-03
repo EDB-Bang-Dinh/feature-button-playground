@@ -240,6 +240,9 @@ uniform vec3 uTorchEmission;
 
 const int MAX_STEPS = 8;
 const float SAMPLE_CLAMP = 1.5;
+// Water waves animate every frame. A long average would melt the ripples into a
+// blurred still image, so pixels whose primary hit is water keep a short memory.
+const float WATER_MIN_BLEND = 1.0 / 16.0;
 
 out vec4 fragColor;
 
@@ -482,19 +485,23 @@ vec3 liftToNeighbours(sampler2D tex, vec2 texel, vec3 history) {
   return max(history, lo);
 }
 
-vec3 tracePath(vec3 origin, vec3 direction, out float primaryT) {
+vec3 tracePath(vec3 origin, vec3 direction, out float primaryT, out bool primaryWater) {
   vec3 ro = origin;
   vec3 rd = direction;
   vec3 throughput = vec3(1.0);
   vec3 radiance = vec3(0.0);
   bool submerged = uWaterOn > 0.5 && origin.y < uWaterY;
   primaryT = 1e9;
+  primaryWater = false;
 
   for (int bounce = 0; bounce < MAX_STEPS; bounce++) {
     if (bounce >= uMaxBounces) break;
     Hit hit = intersectScene(ro, rd);
     // First hit defines the primary surface point used for temporal reprojection.
-    if (bounce == 0) primaryT = hit.kind == 0 ? 1e9 : hit.t;
+    if (bounce == 0) {
+      primaryT = hit.kind == 0 ? 1e9 : hit.t;
+      primaryWater = hit.kind == 2;
+    }
     if (submerged) throughput *= exp(-uWaterAbsorb * min(hit.t, 40.0));
 
     if (hit.kind == 0) {
@@ -577,7 +584,8 @@ void main() {
   vec3 dir = rayDirection(pixel);
 
   float primaryT;
-  vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir, primaryT));
+  bool primaryWater;
+  vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir, primaryT, primaryWater));
 
   // Encode the primary distance into the accumulation alpha so next frame can
   // validate the reprojected history (reject on big depth change = disocclusion).
@@ -625,6 +633,7 @@ void main() {
     previous = sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb);
   }
 
+  if (primaryWater) blend = max(blend, WATER_MIN_BLEND);
   vec3 accumulated = mix(previous, sampleRadiance, blend);
   fragColor = vec4(clamp(accumulated, vec3(0.0), vec3(64.0)), depthCode);
 }
