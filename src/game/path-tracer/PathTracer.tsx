@@ -404,7 +404,7 @@ class VoxelPathTracer {
     // frame or two (killing the rotating-ghost streaks) and the wide spatial
     // denoiser + the extra motion samples keep that fresh image clean. Once
     // settled, fall back to the slow 1/(n+1) EMA for full convergence.
-    this.traceUniforms.uBlend.value = this.interacting ? 0.5 : 1 / (this.samples + 1);
+    this.traceUniforms.uBlend.value = this.interacting ? 0.35 : 1 / (this.samples + 1);
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
