@@ -242,16 +242,14 @@ class VoxelPathTracer {
     this.ensureTargets(width, depth);
 
     this.maxSamples = settings.ptMaxSamples;
-    const bounces = interacting ? Math.min(settings.ptMaxBounces, 2) : settings.ptMaxBounces;
-    // A bounce-count change (moving uses fewer bounces) does not reset the
-    // accumulation: the temporal blend already keeps the converged image, so we
-    // only remember the new value for the next trace.
+    // Bounces stay at the user setting while moving: fewer bounces cut the sky
+    // fill and underwater light paths, which made the scene go dark on rotation.
+    const bounces = settings.ptMaxBounces;
     this.bouncesEffective = bounces;
 
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
-    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 2 : SAMPLES_PER_FRAME;
-    for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl);
+    for (let i = 0; i < SAMPLES_PER_FRAME && this.samples < this.maxSamples; i++) this.traceSample(gl);
 
     this.present(gl, settings);
     return interacting ? "settling" : "active";
