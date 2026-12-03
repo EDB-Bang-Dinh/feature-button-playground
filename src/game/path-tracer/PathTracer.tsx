@@ -383,9 +383,9 @@ class VoxelPathTracer {
     const torchOn = s.torches ? 1 : 0;
     // Keep the glow blocks lit even at sunset (not only at night) so their warm
     // red light bleeds onto the terrain and trees through the path tracer.
-    const glow = torchOn * (0.6 + 1.6 * nightFactor);
-    setVec3(u.uTorchColor.value, TORCH_COLOR, glow);
-    u.uTorchEmission.value.set(1, 0.42, 0.16).multiplyScalar(glow * 5.0);
+    const torchGlow = torchOn * (0.6 + 1.6 * nightFactor);
+    setVec3(u.uTorchColor.value, TORCH_COLOR, torchGlow);
+    u.uTorchEmission.value.set(1, 0.42, 0.16).multiplyScalar(torchGlow * 5.0);
   }
 
   private renderGuide(gl: THREE.WebGLRenderer) {
