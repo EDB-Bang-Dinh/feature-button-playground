@@ -533,35 +533,32 @@ vec3 tracePath(vec3 origin, vec3 direction, out float primaryT, out bool primary
       vec3 refracted = refract(rd, n, eta);
       bool totalInternal = dot(refracted, refracted) < 1e-8;
       float cosI = abs(dot(rd, n));
-      float reflectance = totalInternal ? 1.0 : fresnelDielectric(cosI, eta);
-      // Strong mirror-like base so the lake clearly reflects the sunset sky,
-      // clouds and shoreline (also lowers the per-sample reflect/refract
-      // variance that showed up as black speckle while orbiting).
-      reflectance = 0.22 + 0.78 * reflectance;
-      if (totalInternal || random01() < reflectance) {
-        // Sparkle: when the rippled normal mirrors the view ray straight into
-        // the sun, add a sharp specular glint before casting the reflection.
-        if (fromAbove && dot(rd, n) < 0.0) {
-          vec3 hv = normalize(uLightDir - rd);
-          float glint = pow(max(dot(n, hv), 0.0), 250.0);
-          if (glint > 1e-4 && !occluded(p + n * SHADOW_EPSILON, uLightDir, 1000.0)) {
-            radiance += throughput * uLightColor * glint * 2.5;
-          }
+      float fresnel = totalInternal ? 1.0 : fresnelDielectric(cosI, eta);
+      float reflectance = clamp(0.22 + 0.78 * fresnel, 0.0, 1.0);
+
+      // Soft, broad specular sparkle: low amplitude and wide so glints shimmer
+      // smoothly instead of pinning sharp coloured dots on the ripples.
+      if (fromAbove && dot(rd, n) < 0.0) {
+        vec3 hv = normalize(uLightDir - rd);
+        float glint = pow(max(dot(n, hv), 0.0), 120.0);
+        if (glint > 1e-4 && !occluded(p + n * SHADOW_EPSILON, uLightDir, 1000.0)) {
+          radiance += throughput * uLightColor * glint * 1.4;
         }
-        vec3 reflDir = reflect(rd, n);
-        // Broad, stable sun glitter along the reflection so the water shimmers
-        // like the reference instead of flickering per-sample.
-        if (fromAbove) {
-          float sunSpec = pow(max(dot(reflDir, uLightDir), 0.0), 60.0);
-          radiance += throughput * uLightColor * sunSpec * 0.3;
-        }
-        rd = reflDir;
-        ro = p + n * SHADOW_EPSILON;
-      } else {
-        rd = normalize(refracted);
-        ro = p - n * SHADOW_EPSILON;
-        submerged = rd.y < 0.0;
+        vec3 reflDir0 = reflect(rd, n);
+        float sunSpec = pow(max(dot(reflDir0, uLightDir), 0.0), 40.0);
+        radiance += throughput * uLightColor * sunSpec * 0.2;
       }
+
+      // Deterministic split instead of a random reflect-or-refract pick: the
+      // surface always gives a mirror reflection (weight reflectance, traced
+      // onward) plus a transmitted murky tint (weight 1-reflectance, folded in
+      // as ambient). Picking one branch at random per sample flickered the
+      // colour between warm sky and cool water and left a steady coloured
+      // speckle that temporal/spatial filtering could not remove.
+      radiance += throughput * (1.0 - reflectance) * uWaterAmbient;
+      rd = reflect(rd, n);
+      ro = p + n * SHADOW_EPSILON;
+      throughput *= reflectance;
       continue;
     }
 
