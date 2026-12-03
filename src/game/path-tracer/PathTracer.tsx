@@ -294,7 +294,7 @@ class VoxelPathTracer {
 
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
-    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 3 : SAMPLES_PER_FRAME;
+    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 6 : SAMPLES_PER_FRAME;
     for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl);
 
     this.present(gl, camera, settings);
