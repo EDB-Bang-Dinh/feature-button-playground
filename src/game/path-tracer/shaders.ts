@@ -240,6 +240,12 @@ uniform vec3 uTorchEmission;
 
 const int MAX_STEPS = 8;
 const float SAMPLE_CLAMP = 1.5;
+// Fraction of the darkest neighbouring history a new sample may not fall below.
+// Removes isolated black speckle while real shadow edges keep their contrast.
+const float DARK_SAMPLE_LIFT = 0.5;
+// Water waves animate every frame. A long average would melt the ripples into a
+// blurred still image, so pixels whose primary hit is water keep a short memory.
+const float WATER_MIN_BLEND = 1.0 / 4.0;
 
 out vec4 fragColor;
 
@@ -375,8 +381,8 @@ float fresnelDielectric(float cosI, float eta) {
 
 vec3 waterAttenuation(vec3 p, vec3 lightDir) {
   if (uWaterOn > 0.5 && p.y < uWaterY) {
-    float depth = max(uWaterY - p.y, 0.0);
-    return exp(-uWaterAbsorb * depth / max(lightDir.y, 0.05));
+    float depth = min(max(uWaterY - p.y, 0.0), 12.0);
+    return exp(-uWaterAbsorb * depth / max(lightDir.y, 0.35));
   }
   return vec3(1.0);
 }
@@ -464,20 +470,46 @@ vec3 sanitizeHistory(vec3 c) {
   return clamp(c, vec3(0.0), vec3(64.0));
 }
 
-vec3 tracePath(vec3 origin, vec3 direction, out float primaryT) {
+// Lifts a history value up to the darkest of its 8 neighbours in the previous
+// buffer. An isolated black texel (one unlucky sample at a silhouette or on a
+// shadow edge) is otherwise carried forward and reads as a black dot while the
+// camera moves. Only the lower bound is applied, so sun glints and highlights stay.
+vec3 neighbourMin(sampler2D tex, vec2 texel) {
+  ivec2 size = ivec2(uRenderSize);
+  ivec2 c = ivec2(floor(texel));
+  vec3 lo = vec3(1e9);
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      ivec2 p = clamp(c + ivec2(dx, dy), ivec2(0), size - 1);
+      lo = min(lo, sanitizeHistory(texelFetch(tex, p, 0).rgb));
+    }
+  }
+  return lo;
+}
+
+vec3 liftToNeighbours(sampler2D tex, vec2 texel, vec3 history) {
+  return max(history, neighbourMin(tex, texel));
+}
+
+vec3 tracePath(vec3 origin, vec3 direction, out float primaryT, out bool primaryWater) {
   vec3 ro = origin;
   vec3 rd = direction;
   vec3 throughput = vec3(1.0);
   vec3 radiance = vec3(0.0);
   bool submerged = uWaterOn > 0.5 && origin.y < uWaterY;
   primaryT = 1e9;
+  primaryWater = false;
 
   for (int bounce = 0; bounce < MAX_STEPS; bounce++) {
     if (bounce >= uMaxBounces) break;
     Hit hit = intersectScene(ro, rd);
     // First hit defines the primary surface point used for temporal reprojection.
-    if (bounce == 0) primaryT = hit.kind == 0 ? 1e9 : hit.t;
-    if (submerged) throughput *= exp(-uWaterAbsorb * min(hit.t, 40.0));
+    if (bounce == 0) {
+      primaryT = hit.kind == 0 ? 1e9 : hit.t;
+      primaryWater = hit.kind == 2;
+    }
+    if (submerged) throughput *= exp(-uWaterAbsorb * min(hit.t, 16.0));
 
     if (hit.kind == 0) {
       radiance += throughput * (submerged ? uWaterAmbient : skyRadiance(rd));
@@ -559,7 +591,9 @@ void main() {
   vec3 dir = rayDirection(pixel);
 
   float primaryT;
-  vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir, primaryT));
+  bool primaryWater;
+  vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir, primaryT, primaryWater));
+  sampleRadiance = max(sampleRadiance, neighbourMin(uPrev, gl_FragCoord.xy) * DARK_SAMPLE_LIFT);
 
   // Encode the primary distance into the accumulation alpha so next frame can
   // validate the reprojected history (reject on big depth change = disocclusion).
@@ -572,6 +606,7 @@ void main() {
   // keeps the smoothing when the camera moves without smearing stale pixels.
   // Sky misses get a large distance so the view direction is preserved.
   vec3 previous;
+  float blend = uBlend;
   if (uReproject > 0.5) {
     bool valid = false;
     float tReproj = primaryT < 1.0e8 ? primaryT : DEPTH_RANGE;
@@ -590,17 +625,24 @@ void main() {
         float prevDist = h.a * DEPTH_RANGE;
         float curDist = depthCode * DEPTH_RANGE;
         if (abs(prevDist - curDist) <= max(2.0, curDist * 0.05)) {
-          previous = sanitizeHistory(h.rgb);
+          previous = liftToNeighbours(uPrev, uv * uRenderSize, sanitizeHistory(h.rgb));
           valid = true;
         }
       }
     }
-    if (!valid) previous = sampleRadiance;
+    if (!valid) {
+      // No trustworthy history here (disocclusion or silhouette). Replacing it with
+      // the raw sample froze single noisy samples on screen as dots, so keep the
+      // lifted same-pixel history and let the fresh sample weigh a bit more instead.
+      previous = liftToNeighbours(uPrev, gl_FragCoord.xy, sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb));
+      blend = max(uBlend, 0.25);
+    }
   } else {
     previous = sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb);
   }
 
-  vec3 accumulated = mix(previous, sampleRadiance, uBlend);
+  if (primaryWater) blend = max(blend, WATER_MIN_BLEND);
+  vec3 accumulated = mix(previous, sampleRadiance, blend);
   fragColor = vec4(clamp(accumulated, vec3(0.0), vec3(64.0)), depthCode);
 }
 `;
@@ -729,16 +771,13 @@ void main() {
     ivec2 p = ivec2(floor(vUv * uAccumSize));
     float f = clamp((uSamples + 64.0) / 256.0, 0.0, 1.0);
     float g = clamp((uSamples + 64.0) / 512.0, 0.0, 1.0);
-    int radius = uSamples < 32.0 ? 3 : uSamples < 128.0 ? 2 : uSamples < 384.0 ? 1 : 0;
+    int radius = uSamples < 32.0 ? 2 : uSamples < 128.0 ? 1 : 0;
     float normalSigma = mix(0.05, 0.7, f);
     float depthSigma = mix(0.012, 0.22, f);
     float colorSigma = mix(0.05, 0.9, g);
-    c = fetchAccum(p);
-    int r = radius;
-    if (r <= 0) c = resample();
-    else if (r > 0) { c = denoisePass(c, p, r, normalSigma, depthSigma, colorSigma); }
-    r = min(radius * 2, 3);
-    if (radius > 0) { c = denoisePass(c, p, r, normalSigma, depthSigma, colorSigma); }
+    c = radius > 0
+      ? denoisePass(fetchAccum(p), p, radius, normalSigma, depthSigma, colorSigma)
+      : resample();
   }
 
   if (c.r != c.r || c.g != c.g || c.b != c.b || !(abs(c.r) < 1e8) || !(abs(c.g) < 1e8) || !(abs(c.b) < 1e8)) c = vec3(0.0);
@@ -795,15 +834,15 @@ void main() {
   // God rays: march from the pixel toward the sun, accumulating bright taps.
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 30.0;
+    vec2 delta = (uSunScreen - vUv) / 16.0;
     vec2 uv = vUv;
     float illum = 1.0;
-    for (int i = 0; i < 30; i++) {
-      uv -= delta;
+    for (int i = 0; i < 16; i++) {
+      uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) rays += brightPass(uv) * illum;
-      illum *= 0.93;
+      illum *= 0.88;
     }
-    rays /= 30.0;
+    rays /= 16.0;
   }
 
   // Lens flare: ghost chain through the screen centre + halo + starburst.

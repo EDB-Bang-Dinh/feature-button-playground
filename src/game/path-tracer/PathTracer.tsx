@@ -7,6 +7,16 @@ import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume"
 import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT, POST_FRAGMENT } from "./shaders";
 
 const SAMPLES_PER_FRAME = 2;
+// Once converged, only water scenes keep tracing; a single sample per frame keeps
+// the waves moving without paying the full per-frame cost.
+const SAMPLES_WHEN_CONVERGED = 1;
+// Each sample is a full trace of every pixel, so moving at 12 samples per frame cost
+// about 15 FPS. Two samples per frame keep the frame rate high while the reprojected
+// history fills in the remaining detail.
+const SAMPLES_WHILE_MOVING = 2;
+// Bounces while the camera moves. Two bounces left reflections of the terrain
+// without indirect light, which read as black mirrors during orbiting.
+const MOVING_BOUNCES = 3;
 const MIN_DISPLAY_SAMPLES = 16;
 // Never drop the accumulation below this weight while the camera moves: the
 // buffer keeps its converged content and only adapts, so a mouse move shows a
@@ -25,6 +35,9 @@ const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
 const SUN_ANGULAR_RADIUS = 0.02;
+// The water absorption coefficient is per world unit; at full strength a few units
+// of depth already cut the light to ~0, which made everything seen underwater black.
+const WATER_ABSORB_SCALE = 0.06;
 const TORCH_COLOR = new THREE.Color(1, 0.45, 0.16);
 const TORCH_POSITIONS = TORCHES.map(
   ([x, z]) => new THREE.Vector3(x, Math.max(height(x, z), WATER) + 1 + TORCH_FLAME_LIFT, z),
@@ -292,7 +305,7 @@ class VoxelPathTracer {
     this.ensureTargets(width, depth);
 
     this.maxSamples = settings.ptMaxSamples;
-    const bounces = interacting ? Math.min(settings.ptMaxBounces, 2) : settings.ptMaxBounces;
+    const bounces = interacting ? Math.min(settings.ptMaxBounces, MOVING_BOUNCES) : settings.ptMaxBounces;
     // A bounce-count change (moving uses fewer bounces) does not reset the
     // accumulation: the temporal blend already keeps the converged image, so we
     // only remember the new value for the next trace.
@@ -300,8 +313,15 @@ class VoxelPathTracer {
 
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
-    const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 6 : SAMPLES_PER_FRAME;
-    for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl, i);
+    const converged = this.samples >= this.maxSamples;
+    const samplesThisFrame = interacting
+      ? SAMPLES_WHILE_MOVING
+      : converged
+        ? SAMPLES_WHEN_CONVERGED
+        : SAMPLES_PER_FRAME;
+    // Water keeps tracing after the image converges: its waves move every frame, so
+    // a frozen accumulation would show a still, blurred reflection.
+    for (let i = 0; i < samplesThisFrame && (this.samples < this.maxSamples || settings.water); i++) this.traceSample(gl, i);
 
     this.present(gl, camera, settings);
     return interacting ? "settling" : "active";
@@ -418,14 +438,14 @@ class VoxelPathTracer {
     u.uDayFactor.value = THREE.MathUtils.clamp(sunDir.y * 2.0 + 0.2, 0.0, 1.0);
 
     const waterColor = new THREE.Color(s.waterColor);
-    const absorbStrength = 0.5 + 1.5 * s.waterOpacity;
+    const absorbStrength = (0.5 + 1.5 * s.waterOpacity) * WATER_ABSORB_SCALE;
     u.uWaterOn.value = s.water ? 1 : 0;
     u.uWaterAbsorb.value.set(
       (1 - waterColor.r) * absorbStrength + 0.02,
       (1 - waterColor.g) * absorbStrength + 0.02,
       (1 - waterColor.b) * absorbStrength + 0.02,
     );
-    setVec3(u.uWaterAmbient.value, waterColor, 0.16 * brightness);
+    setVec3(u.uWaterAmbient.value, waterColor, 0.6 * brightness);
 
     u.uTime.value = performance.now() * 0.001;
     u.uWaveAmp.value = s.water ? THREE.MathUtils.clamp(0.03 + s.waveIntensity * 0.1, 0, 0.26) : 0;
