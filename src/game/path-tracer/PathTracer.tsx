@@ -10,6 +10,10 @@ const SAMPLES_PER_FRAME = 2;
 // Once converged, only water scenes keep tracing; a single sample per frame keeps
 // the waves moving without paying the full per-frame cost.
 const SAMPLES_WHEN_CONVERGED = 1;
+// Each sample is a full trace of every pixel, so moving at 12 samples per frame cost
+// about 15 FPS. Two samples per frame keep the frame rate high while the reprojected
+// history fills in the remaining detail.
+const SAMPLES_WHILE_MOVING = 2;
 // Bounces while the camera moves. Two bounces left reflections of the terrain
 // without indirect light, which read as black mirrors during orbiting.
 const MOVING_BOUNCES = 3;
@@ -33,7 +37,7 @@ const TORCH_FLAME_LIFT = 0.6;
 const SUN_ANGULAR_RADIUS = 0.02;
 // The water absorption coefficient is per world unit; at full strength a few units
 // of depth already cut the light to ~0, which made everything seen underwater black.
-const WATER_ABSORB_SCALE = 0.12;
+const WATER_ABSORB_SCALE = 0.06;
 const TORCH_COLOR = new THREE.Color(1, 0.45, 0.16);
 const TORCH_POSITIONS = TORCHES.map(
   ([x, z]) => new THREE.Vector3(x, Math.max(height(x, z), WATER) + 1 + TORCH_FLAME_LIFT, z),
@@ -311,7 +315,7 @@ class VoxelPathTracer {
     this.renderGuide(gl);
     const converged = this.samples >= this.maxSamples;
     const samplesThisFrame = interacting
-      ? SAMPLES_PER_FRAME * 6
+      ? SAMPLES_WHILE_MOVING
       : converged
         ? SAMPLES_WHEN_CONVERGED
         : SAMPLES_PER_FRAME;
@@ -441,7 +445,7 @@ class VoxelPathTracer {
       (1 - waterColor.g) * absorbStrength + 0.02,
       (1 - waterColor.b) * absorbStrength + 0.02,
     );
-    setVec3(u.uWaterAmbient.value, waterColor, 0.35 * brightness);
+    setVec3(u.uWaterAmbient.value, waterColor, 0.6 * brightness);
 
     u.uTime.value = performance.now() * 0.001;
     u.uWaveAmp.value = s.water ? THREE.MathUtils.clamp(0.03 + s.waveIntensity * 0.1, 0, 0.26) : 0;
