@@ -464,6 +464,24 @@ vec3 sanitizeHistory(vec3 c) {
   return clamp(c, vec3(0.0), vec3(64.0));
 }
 
+// Lifts a history value up to the darkest of its 8 neighbours in the previous
+// buffer. An isolated black texel (one unlucky sample at a silhouette or on a
+// shadow edge) is otherwise carried forward and reads as a black dot while the
+// camera moves. Only the lower bound is applied, so sun glints and highlights stay.
+vec3 liftToNeighbours(sampler2D tex, vec2 texel, vec3 history) {
+  ivec2 size = ivec2(uRenderSize);
+  ivec2 c = ivec2(floor(texel));
+  vec3 lo = vec3(1e9);
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      ivec2 p = clamp(c + ivec2(dx, dy), ivec2(0), size - 1);
+      lo = min(lo, sanitizeHistory(texelFetch(tex, p, 0).rgb));
+    }
+  }
+  return max(history, lo);
+}
+
 vec3 tracePath(vec3 origin, vec3 direction, out float primaryT) {
   vec3 ro = origin;
   vec3 rd = direction;
@@ -572,6 +590,7 @@ void main() {
   // keeps the smoothing when the camera moves without smearing stale pixels.
   // Sky misses get a large distance so the view direction is preserved.
   vec3 previous;
+  float blend = uBlend;
   if (uReproject > 0.5) {
     bool valid = false;
     float tReproj = primaryT < 1.0e8 ? primaryT : DEPTH_RANGE;
@@ -590,17 +609,23 @@ void main() {
         float prevDist = h.a * DEPTH_RANGE;
         float curDist = depthCode * DEPTH_RANGE;
         if (abs(prevDist - curDist) <= max(2.0, curDist * 0.05)) {
-          previous = sanitizeHistory(h.rgb);
+          previous = liftToNeighbours(uPrev, uv * uRenderSize, sanitizeHistory(h.rgb));
           valid = true;
         }
       }
     }
-    if (!valid) previous = sampleRadiance;
+    if (!valid) {
+      // No trustworthy history here (disocclusion or silhouette). Replacing it with
+      // the raw sample froze single noisy samples on screen as dots, so keep the
+      // lifted same-pixel history and let the fresh sample weigh a bit more instead.
+      previous = liftToNeighbours(uPrev, gl_FragCoord.xy, sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb));
+      blend = max(uBlend, 0.25);
+    }
   } else {
     previous = sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb);
   }
 
-  vec3 accumulated = mix(previous, sampleRadiance, uBlend);
+  vec3 accumulated = mix(previous, sampleRadiance, blend);
   fragColor = vec4(clamp(accumulated, vec3(0.0), vec3(64.0)), depthCode);
 }
 `;
