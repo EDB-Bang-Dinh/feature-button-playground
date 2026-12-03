@@ -244,8 +244,10 @@ const float SAMPLE_CLAMP = 1.5;
 // Removes isolated black speckle while real shadow edges keep their contrast.
 const float DARK_SAMPLE_LIFT = 0.5;
 // Water waves animate every frame. A long average would melt the ripples into a
-// blurred still image, so pixels whose primary hit is water keep a short memory.
-const float WATER_MIN_BLEND = 1.0 / 4.0;
+// blurred still image, but too short a memory lets the per-sample reflect/refract
+// choice show as coloured speckle. 1/10 keeps ripples moving while averaging the
+// reflection noise away.
+const float WATER_MIN_BLEND = 1.0 / 10.0;
 
 out vec4 fragColor;
 
@@ -665,6 +667,7 @@ void main() {
 
   vec3 n;
   float depth;
+  float isWater = 0.0;
 
   float voxelT; ivec3 cell; vec3 voxelNormal; vec3 voxelAlbedo;
   bool hasVoxel = dda(gridRo, rd, 1e9, voxelT, cell, voxelNormal, voxelAlbedo);
@@ -678,17 +681,20 @@ void main() {
       if (abs(p.x) < WATER_HALF_EXTENT && abs(p.z) < WATER_HALF_EXTENT) {
         n = waterNormal(vec2(p.x, p.z), rd.y > 0.0 ? -1.0 : 1.0);
         depth = waterT;
+        isWater = 1.0;
       }
     }
   }
 
   if (depth > 1e8) {
-    fragColor = vec4(0.5, 0.5, 1.0, 1.0);
+    fragColor = vec4(0.5, 0.5, 1.0, 0.0);
     return;
   }
 
   float depthNorm = clamp(depth / DEPTH_MAX, 0.0, 1.0);
-  fragColor = vec4(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, depthNorm, 1.0);
+  // Alpha flags water so the denoiser can average across the rippled surface
+  // (wave normals differ every pixel and would otherwise veto the smoothing).
+  fragColor = vec4(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, depthNorm, isWater);
 }
 `;
 
@@ -713,6 +719,12 @@ vec3 fetchAccum(ivec2 p) {
 vec3 gbuf(ivec2 p) {
   ivec2 size = textureSize(uGBuffer, 0);
   return texelFetch(uGBuffer, clamp(p, ivec2(0), size - ivec2(1)), 0).rgb;
+}
+
+// Alpha of the guide stores whether the primary hit was water (1) or not (0).
+float gbufWater(ivec2 p) {
+  ivec2 size = textureSize(uGBuffer, 0);
+  return texelFetch(uGBuffer, clamp(p, ivec2(0), size - ivec2(1)), 0).a;
 }
 
 vec3 acesFilm(vec3 x) {
@@ -741,6 +753,14 @@ vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSi
   float centerD = gbuf(p).z;
   float centerL = luma(src);
   float spatialDenom = float(radius * radius) + 1.0;
+  // Water has a different wave normal every pixel, so the normal/depth/colour
+  // gates would refuse to blend it and leave the reflection noise untouched.
+  // Widen them for water pixels so the rippled surface averages into one another
+  // and the coloured speckle is removed.
+  float centerWater = gbufWater(p);
+  float nSig = mix(normalSigma, 4.0, centerWater);
+  float dSig = mix(depthSigma, max(depthSigma, 0.25), centerWater);
+  float cSig = mix(colorSigma, max(colorSigma, 1.2), centerWater);
 
   vec3 sum = vec3(0.0);
   float weightSum = 0.0;
@@ -752,9 +772,9 @@ vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSi
       vec3 g = gbuf(p + ivec2(dx, dy));
       float fs = exp(-sp / spatialDenom);
       // matching normals (dot -> 1) keep full weight, differing faces are cut.
-      float wNormal = exp(-max(1.0 - dot(centerN, decodeNormal(g)), 0.0) / (normalSigma * normalSigma));
-      float wDepth = exp(-abs(g.z - centerD) / (depthSigma * depthSigma + 1e-4));
-      float wColor = exp(-abs(luma(s) - centerL) / (colorSigma * (centerL + 0.05)));
+      float wNormal = exp(-max(1.0 - dot(centerN, decodeNormal(g)), 0.0) / (nSig * nSig));
+      float wDepth = exp(-abs(g.z - centerD) / (dSig * dSig + 1e-4));
+      float wColor = exp(-abs(luma(s) - centerL) / (cSig * (centerL + 0.05)));
       float w = fs * wNormal * wDepth * wColor;
       sum += s * w;
       weightSum += w;
