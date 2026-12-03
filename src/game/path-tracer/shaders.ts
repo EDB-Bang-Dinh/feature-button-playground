@@ -240,6 +240,9 @@ uniform vec3 uTorchEmission;
 
 const int MAX_STEPS = 8;
 const float SAMPLE_CLAMP = 1.5;
+// Fraction of the darkest neighbouring history a new sample may not fall below.
+// Removes isolated black speckle while real shadow edges keep their contrast.
+const float DARK_SAMPLE_LIFT = 0.5;
 // Water waves animate every frame. A long average would melt the ripples into a
 // blurred still image, so pixels whose primary hit is water keep a short memory.
 const float WATER_MIN_BLEND = 1.0 / 4.0;
@@ -471,7 +474,7 @@ vec3 sanitizeHistory(vec3 c) {
 // buffer. An isolated black texel (one unlucky sample at a silhouette or on a
 // shadow edge) is otherwise carried forward and reads as a black dot while the
 // camera moves. Only the lower bound is applied, so sun glints and highlights stay.
-vec3 liftToNeighbours(sampler2D tex, vec2 texel, vec3 history) {
+vec3 neighbourMin(sampler2D tex, vec2 texel) {
   ivec2 size = ivec2(uRenderSize);
   ivec2 c = ivec2(floor(texel));
   vec3 lo = vec3(1e9);
@@ -482,7 +485,11 @@ vec3 liftToNeighbours(sampler2D tex, vec2 texel, vec3 history) {
       lo = min(lo, sanitizeHistory(texelFetch(tex, p, 0).rgb));
     }
   }
-  return max(history, lo);
+  return lo;
+}
+
+vec3 liftToNeighbours(sampler2D tex, vec2 texel, vec3 history) {
+  return max(history, neighbourMin(tex, texel));
 }
 
 vec3 tracePath(vec3 origin, vec3 direction, out float primaryT, out bool primaryWater) {
@@ -586,6 +593,7 @@ void main() {
   float primaryT;
   bool primaryWater;
   vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir, primaryT, primaryWater));
+  sampleRadiance = max(sampleRadiance, neighbourMin(uPrev, gl_FragCoord.xy) * DARK_SAMPLE_LIFT);
 
   // Encode the primary distance into the accumulation alpha so next frame can
   // validate the reprojected history (reject on big depth change = disocclusion).
