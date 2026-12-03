@@ -440,11 +440,28 @@ vec3 directDiffuse(vec3 p, vec3 n, vec3 alb) {
 }
 
 // Luminance clamp preserves hue: a stray bright sample is scaled down toward
-// the threshold instead of being flattened to white.
+// the threshold instead of being flattened to white. Also sanitises NaN (x != x)
+// and negatives: a single bad sample used to get written into the accumulation
+// and then stick + spread through the bilinear reprojection, showing up as
+// persistent black/white speckles (notably over water and underwater).
 vec3 clampRadiance(vec3 r) {
+  if (r.x != r.x) r.x = 0.0;
+  if (r.y != r.y) r.y = 0.0;
+  if (r.z != r.z) r.z = 0.0;
+  r = max(r, vec3(0.0));
   float luma = dot(r, vec3(0.2126, 0.7152, 0.0722));
   if (luma > SAMPLE_CLAMP) r *= SAMPLE_CLAMP / luma;
   return min(r, vec3(SAMPLE_CLAMP * 3.0));
+}
+
+// Light sanitiser for values read back from the accumulation buffer: kill NaN/
+// inf (which would otherwise persist and get smeared by the bilinear
+// reprojection) but keep legitimately bright HDR values for the bloom.
+vec3 sanitizeHistory(vec3 c) {
+  if (c.x != c.x) c.x = 0.0;
+  if (c.y != c.y) c.y = 0.0;
+  if (c.z != c.z) c.z = 0.0;
+  return clamp(c, vec3(0.0), vec3(64.0));
 }
 
 vec3 tracePath(vec3 origin, vec3 direction, out float primaryT) {
@@ -573,18 +590,18 @@ void main() {
         float prevDist = h.a * DEPTH_RANGE;
         float curDist = depthCode * DEPTH_RANGE;
         if (abs(prevDist - curDist) <= max(2.0, curDist * 0.05)) {
-          previous = h.rgb;
+          previous = sanitizeHistory(h.rgb);
           valid = true;
         }
       }
     }
     if (!valid) previous = sampleRadiance;
   } else {
-    previous = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
+    previous = sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb);
   }
 
   vec3 accumulated = mix(previous, sampleRadiance, uBlend);
-  fragColor = vec4(accumulated, depthCode);
+  fragColor = vec4(clamp(accumulated, vec3(0.0), vec3(64.0)), depthCode);
 }
 `;
 

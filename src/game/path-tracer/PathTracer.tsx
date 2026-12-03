@@ -425,7 +425,7 @@ class VoxelPathTracer {
       (1 - waterColor.g) * absorbStrength + 0.02,
       (1 - waterColor.b) * absorbStrength + 0.02,
     );
-    setVec3(u.uWaterAmbient.value, waterColor, 0.08 * brightness);
+    setVec3(u.uWaterAmbient.value, waterColor, 0.16 * brightness);
 
     u.uTime.value = performance.now() * 0.001;
     u.uWaveAmp.value = s.water ? THREE.MathUtils.clamp(0.03 + s.waveIntensity * 0.1, 0, 0.26) : 0;
@@ -528,11 +528,11 @@ class VoxelPathTracer {
     pu.uTime.value = performance.now() * 0.001;
     pu.uBloom.value = s.bloom ? 1 : 0;
     pu.uBloomIntensity.value = s.bloomIntensity;
-    // God rays and lens flare march over bright samples; while the image is still
-    // noisy (camera moving) that turns fireflies into streaky "broken ray" specks,
-    // so hold them until the view settles. Bloom stays on to mask motion noise.
-    pu.uGodrays.value = s.godrays && !this.interacting ? 1 : 0;
-    pu.uFlare.value = s.godrays && !this.interacting ? 1 : 0;
+    // God rays + lens flare stay on while moving too (the accumulation is now
+    // NaN/hot sanitised so the bright-pass no longer turns stray samples into
+    // streaky specks). Only hidden when the sun is behind the camera.
+    pu.uGodrays.value = s.godrays ? 1 : 0;
+    pu.uFlare.value = s.godrays ? 1 : 0;
 
     gl.setRenderTarget(null);
     gl.render(this.postScene, this.quadCamera);
