@@ -12,6 +12,12 @@ const MIN_DISPLAY_SAMPLES = 16;
 // buffer keeps its converged content and only adapts, so a mouse move shows a
 // clean image instead of a single noisy sample (the old "sample = 0" speckle).
 const ACCUM_FLOOR = 8;
+// While moving, the reprojected history is folded into each frame at this weight
+// (in "fresh-sample" units). The per-frame samples themselves are averaged with
+// w_k = 1/(MOTION_HISTORY + k + 1) so they contribute EQUALLY — a constant EMA
+// weights them geometrically and throws most of them away, which is what left the
+// rotating image grainy.
+const MOTION_HISTORY = 12;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.12;
@@ -295,7 +301,7 @@ class VoxelPathTracer {
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
     const samplesThisFrame = interacting ? SAMPLES_PER_FRAME * 6 : SAMPLES_PER_FRAME;
-    for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl);
+    for (let i = 0; i < samplesThisFrame && this.samples < this.maxSamples; i++) this.traceSample(gl, i);
 
     this.present(gl, camera, settings);
     return interacting ? "settling" : "active";
@@ -365,10 +371,9 @@ class VoxelPathTracer {
     u.uRenderSize.value.set(width, depth);
     u.uMaxBounces.value = bounces;
 
-    // Reproject against the previous frame's camera only while moving: then the
-    // history is realigned to the new view (no ghost) and can be weighted heavily.
-    // When settled we read this pixel's own history exactly (texelFetch) so the
-    // sub-pixel jitter keeps accumulating into a crisp, anti-aliased image.
+    // Reproject against the previous frame's camera. uReproject itself is toggled
+    // per-sample in traceSample (only the first sample of a frame reprojects the
+    // real history buffer); here we just publish the previous camera basis.
     if (this.hasPrevCam) {
       u.uPrevCamPos.value.copy(this.prevCamPos);
       u.uPrevCamForward.value.copy(this.prevCamForward);
@@ -376,7 +381,6 @@ class VoxelPathTracer {
       u.uPrevCamUp.value.copy(this.prevCamUp);
       u.uPrevTanHalfFov.value = this.prevTanHalfFov;
       u.uPrevAspect.value = this.prevAspect;
-      u.uReproject.value = this.interacting ? 1 : 0;
     } else {
       u.uPrevCamPos.value.copy(camPos);
       u.uPrevCamForward.value.copy(camForward);
@@ -384,7 +388,6 @@ class VoxelPathTracer {
       u.uPrevCamUp.value.copy(camUp);
       u.uPrevTanHalfFov.value = tanHalfFov;
       u.uPrevAspect.value = aspect;
-      u.uReproject.value = 0;
     }
     this.prevCamPos.copy(camPos);
     this.prevCamForward.copy(camForward);
@@ -442,17 +445,26 @@ class VoxelPathTracer {
     gl.render(this.gbufScene, this.quadCamera);
   }
 
-  private traceSample(gl: THREE.WebGLRenderer) {
+  private traceSample(gl: THREE.WebGLRenderer, frameIndex: number) {
     const read = this.targets[this.current]!;
     const write = this.targets[1 - this.current]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.samples;
-    // With temporal reprojection the previous buffer is realigned to the new
-    // view, so history stays valid while orbiting. That lets us keep a strong
-    // history weight (0.2 new-sample blend) to smooth the per-frame noise
-    // without smearing ghosts the way the old same-pixel EMA did. Once settled,
-    // fall back to the slow 1/(n+1) EMA for full convergence.
-    this.traceUniforms.uBlend.value = this.interacting ? 0.15 : 1 / (this.samples + 1);
+    if (this.interacting && this.samples > 0) {
+      // Within this frame every fresh sample has equal weight 1/(H + k + 1), with
+      // the reprojected history folded in at weight H. Reprojection is applied
+      // ONLY to the first sample (that is the real previous-frame buffer); later
+      // samples read this frame's own accumulator, which already lives in the
+      // current view — reprojecting it again would shift it every sample and
+      // produce the smeared grain we saw.
+      this.traceUniforms.uBlend.value = 1 / (MOTION_HISTORY + frameIndex + 1);
+      this.traceUniforms.uReproject.value = frameIndex === 0 ? 1 : 0;
+    } else {
+      // Fresh buffer (seed with the first sample) or settled: plain same-pixel
+      // accumulation so sub-pixel jitter converges to a crisp image.
+      this.traceUniforms.uBlend.value = 1 / (this.samples + 1);
+      this.traceUniforms.uReproject.value = 0;
+    }
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
