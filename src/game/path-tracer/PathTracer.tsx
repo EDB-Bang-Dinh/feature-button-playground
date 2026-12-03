@@ -452,7 +452,7 @@ class VoxelPathTracer {
     // history weight (0.2 new-sample blend) to smooth the per-frame noise
     // without smearing ghosts the way the old same-pixel EMA did. Once settled,
     // fall back to the slow 1/(n+1) EMA for full convergence.
-    this.traceUniforms.uBlend.value = this.interacting ? 0.2 : 1 / (this.samples + 1);
+    this.traceUniforms.uBlend.value = this.interacting ? 0.15 : 1 / (this.samples + 1);
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
