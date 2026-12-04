@@ -27,10 +27,6 @@ const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.18;
 const SAMPLE_CLAMP = 1.5;
-// While the camera moves the picture is traced at this fraction of the normal
-// resolution. A full resolution trace per frame is what made the rotation
-// stutter; a small image that is reprojected every frame stays fluid.
-const MOVING_RESOLUTION_SCALE = 0.4;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
@@ -265,6 +261,7 @@ class VoxelPathTracer {
 
   render(
     gl: THREE.WebGLRenderer,
+    scene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
     settings: Settings,
     delta: number,
@@ -304,20 +301,16 @@ class VoxelPathTracer {
       this.reset();
     }
 
-    // While the camera moves the picture stays path traced, but it is traced at
-    // a fraction of the resolution and with a single sample per frame. The
-    // history is reprojected into the new view, so the image follows the camera
-    // instead of smearing, and the cheap frame keeps the rotation fluid.
+    // Keep camera interaction responsive with the regular scene renderer.
+    // Path tracing resumes only after the view has stopped moving.
     const moving = this.settledSeconds < CAMERA_SETTLE_SECONDS;
     if (moving !== this.moving) {
       this.moving = moving;
-      // The moving picture is traced into its own (smaller) buffers, so the
-      // accumulation starts again from a fresh sample.
-      this.samples = 0;
-      this.reportSamples(true);
-      // Trace a fresh sample right after the camera comes to rest instead of
-      // waiting for the throttle to earn one.
-      this.traceCredit = 1;
+      if (!moving) {
+        // The camera came to rest: start a fresh accumulation for the new view.
+        this.samples = 0;
+        this.reportSamples(true);
+      }
     }
 
     if (moving) {
@@ -329,22 +322,8 @@ class VoxelPathTracer {
     }
 
     if (moving) {
-      // The moving picture is traced small and reprojected into the new view:
-      // one cheap sample per frame instead of a full resolution trace, so the
-      // rotation stays fluid while the image still follows the camera.
-      const { width, height: depth } = computeRenderSize(
-        cssWidth,
-        cssHeight,
-        settings.ptResolutionScale * MOVING_RESOLUTION_SCALE,
-      );
-      this.ensureTargets(width, depth);
-      this.maxSamples = settings.ptMaxSamples;
-      this.bouncesEffective = settings.ptMaxBounces;
-      this.writeUniforms(camera, settings, width, depth, settings.ptMaxBounces);
-      this.renderGuide(gl);
-      this.traceSample(gl, 1 / (this.samples + 1), WATER_MIN_BLEND, true);
-      this.traceCredit = 1;
-      this.present(gl, camera, settings, true);
+      gl.setRenderTarget(null);
+      gl.render(scene, camera);
       return "settling";
     }
 
@@ -535,7 +514,6 @@ class VoxelPathTracer {
     gl: THREE.WebGLRenderer,
     blend: number,
     waterBlend: number,
-    reproject = false,
   ) {
     const read = this.targets[this.current]!;
     const write = this.targets[1 - this.current]!;
@@ -544,7 +522,7 @@ class VoxelPathTracer {
     this.traceUniforms.uSampleClamp.value = SAMPLE_CLAMP;
     this.traceUniforms.uBlend.value = blend;
     this.traceUniforms.uWaterBlend.value = waterBlend;
-    this.traceUniforms.uReproject.value = reproject ? 1 : 0;
+    this.traceUniforms.uReproject.value = 0;
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
@@ -577,35 +555,19 @@ class VoxelPathTracer {
     });
   }
 
-  private present(
-    gl: THREE.WebGLRenderer,
-    camera: THREE.PerspectiveCamera,
-    s: Settings,
-    moving = false,
-  ) {
+  private present(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, s: Settings) {
     const accumulated = this.targets[this.current]!;
     this.displayUniforms.uAccum.value = accumulated.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(accumulated.width, accumulated.height);
-    // While moving the filter has to stay wide: the reported sample count is
-    // capped so the denoiser keeps averaging instead of tightening up on a
-    // picture that is still changing.
-    this.displayUniforms.uSamples.value = moving ? Math.min(this.samples, 8) : this.samples;
-    // While moving the picture is built from a single small sample per frame,
-    // so the denoiser has to use its wide filter to hide the grain.
-    this.displayUniforms.uMoving.value = moving ? 1 : 0;
+    this.displayUniforms.uSamples.value = this.samples;
+    this.displayUniforms.uMoving.value = 0;
     this.displayUniforms.uExposure.value = s.exposure;
     this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
 
     const cssWidth = gl.domElement.width;
     const cssHeight = gl.domElement.height;
-    // While moving the filtered picture is rendered at the (small) size of the
-    // accumulation and the post pass scales it up. The denoiser is the most
-    // expensive part of the frame, so running it on the small picture is what
-    // keeps the rotation smooth.
-    const targetWidth = moving ? accumulated.width : cssWidth;
-    const targetHeight = moving ? accumulated.height : cssHeight;
-    this.ensureSceneTarget(targetWidth, targetHeight);
+    this.ensureSceneTarget(cssWidth, cssHeight);
 
     // Render the tonemapped PT result into an offscreen buffer so the post pass
     // can read it for bloom / god rays / lens flare.
@@ -692,6 +654,7 @@ export function PathTracer() {
     try {
       tracer.render(
         gl,
+        scene,
         camera as THREE.PerspectiveCamera,
         useGame.getState(),
         Math.min(delta, 0.05),
