@@ -6,10 +6,14 @@ import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from ".
 import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
 import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT, POST_FRAGMENT } from "./shaders";
 
-const SAMPLES_PER_FRAME = 2;
+const SAMPLES_PER_FRAME = 1;
 // Once converged, only water scenes keep tracing; a single sample per frame keeps
 // the waves moving without paying the full per-frame cost.
 const SAMPLES_WHEN_CONVERGED = 1;
+// Trace work is throttled so the frame time stays near 60 FPS. When frames run
+// long, each frame earns only the fraction of a sample the budget allows.
+const TARGET_FRAME_SECONDS = 1 / 60;
+const MIN_TRACE_SHARE = 0.2;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.12;
@@ -222,6 +226,8 @@ class VoxelPathTracer {
   private readonly cameraAnchorQuaternion = new THREE.Quaternion();
   private hasCameraAnchor = false;
   private settledSeconds = 0;
+  private frameSecondsEma = TARGET_FRAME_SECONDS;
+  private traceCredit = 0;
 
   constructor() {
     this.volume.format = THREE.RGBAFormat;
@@ -247,6 +253,8 @@ class VoxelPathTracer {
   ): "settling" | "active" {
     const cssWidth = gl.domElement.width;
     const cssHeight = gl.domElement.height;
+
+    this.frameSecondsEma = THREE.MathUtils.lerp(this.frameSecondsEma, delta, 0.1);
 
     camera.updateMatrixWorld();
     camera.getWorldPosition(this.cameraPosition);
@@ -312,13 +320,22 @@ class VoxelPathTracer {
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
     const converged = this.samples >= this.maxSamples;
-    const samplesThisFrame = converged ? SAMPLES_WHEN_CONVERGED : SAMPLES_PER_FRAME;
+    const samplesWanted = converged ? SAMPLES_WHEN_CONVERGED : SAMPLES_PER_FRAME;
+    this.traceCredit += samplesWanted * this.traceShare();
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
-    for (let i = 0; i < samplesThisFrame && (this.samples < this.maxSamples || settings.water); i++) this.traceSample(gl);
+    while (this.traceCredit >= 1 && (this.samples < this.maxSamples || settings.water)) {
+      this.traceSample(gl);
+      this.traceCredit -= 1;
+    }
+    this.traceCredit = Math.min(this.traceCredit, 1);
 
     this.present(gl, camera, settings);
     return interacting ? "settling" : "active";
+  }
+
+  private traceShare() {
+    return THREE.MathUtils.clamp(TARGET_FRAME_SECONDS / this.frameSecondsEma, MIN_TRACE_SHARE, 1);
   }
 
   private reset() {

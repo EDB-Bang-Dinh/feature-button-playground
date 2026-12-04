@@ -24,7 +24,7 @@ export const DEFAULTS: Settings = {
   bloom: true, bloomIntensity: 0.38, ao: true, aoIntensity: 0.65, dof: false, dofFocus: 0.02, godrays: true,
   chroma: false, chromaAmount: 0.0015, vignette: true, vignetteAmount: 0.35, grain: false, grainAmount: 0.15,
   tonemap: true, contrast: 0.08, saturation: 0.16, hue: 0, dpr: 1.5, pathTracing: true,
-  ptResolutionScale: 1, ptMaxSamples: 256, ptMaxBounces: 6, ptDenoiser: true, ptAdaptiveRes: true,
+  ptResolutionScale: 1, ptMaxSamples: 128, ptMaxBounces: 6, ptDenoiser: true, ptAdaptiveRes: true,
 };
 
 export const PRESETS: Record<string, Partial<Settings>> = {
