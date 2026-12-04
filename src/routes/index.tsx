@@ -51,7 +51,7 @@ function Game() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-background">
-      <Canvas shadows="soft" camera={{ position: [14, 7.6, 14], rotation: [0, 0, 0], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
+      <Canvas shadows="soft" camera={{ position: [10, 9.5, -10], rotation: [-0.1, 0, 0], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
         onCreated={({ gl }) => gl.domElement.parentElement?.parentElement?.setAttribute("data-scene-ready", "1")}>
         <Suspense fallback={null}>
           <FpsCounter displayRef={fpsDisplayRef} />

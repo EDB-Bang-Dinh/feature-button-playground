@@ -170,7 +170,6 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
 
   useEffect(() => {
     camera.rotation.order = "YXZ";
-    camera.rotation.set(-0.16, Math.PI * 0.25, 0);
   }, [camera]);
 
   useEffect(() => {
