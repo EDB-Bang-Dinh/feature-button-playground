@@ -30,11 +30,12 @@ const SAMPLE_CLAMP = 1.5;
 // While the camera moves the picture is traced at this fraction of the normal
 // resolution. A full resolution trace per frame is what made the rotation
 // stutter; a smaller image that is reprojected every frame stays fluid.
-const MOVING_RESOLUTION_SCALE = 0.6;
-// The fresh sample always keeps this share of the picture while moving. Without
-// it the accumulation would keep more and more of the reprojected history and
-// the image would lag behind the camera as a smear.
-const MOVING_MIN_BLEND = 0.35;
+const MOVING_RESOLUTION_SCALE = 0.65;
+// The fresh sample always keeps this share of the picture while moving. It is
+// the weight of one sample in the temporal window: with a small window the
+// picture follows the camera quickly but stays grainy, with a large window it
+// is clean but lags behind as a smear.
+const MOVING_MIN_BLEND = 0.15;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
