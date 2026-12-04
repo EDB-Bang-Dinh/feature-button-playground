@@ -208,7 +208,6 @@ class VoxelPathTracer {
     uExposure: { value: 1 },
     uSamples: { value: 0 },
     uDenoise: { value: 1 },
-    uMoving: { value: 0 },
   };
 
   private readonly display = new THREE.ShaderMaterial({
@@ -438,6 +437,7 @@ class VoxelPathTracer {
 
   private reset() {
     this.settledSeconds = 0;
+    this.hasHistoryCam = false;
     this.clearSamples(true);
   }
 
@@ -672,21 +672,19 @@ class VoxelPathTracer {
     moving = false,
   ) {
     // While moving the picture is the reprojected accumulation, which is
-    // already converged: it needs no denoiser and no resampling blur.
+    // already converged: it goes through the same display pipeline as the
+    // settled image, so both look identical.
     const source = moving && this.resolveTarget ? this.resolveTarget : this.targets[this.current]!;
     this.displayUniforms.uAccum.value = source.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(source.width, source.height);
     this.displayUniforms.uSamples.value = this.samples;
-    this.displayUniforms.uMoving.value = moving ? 1 : 0;
     this.displayUniforms.uExposure.value = s.exposure;
-    this.displayUniforms.uDenoise.value = s.ptDenoiser && !moving ? 1 : 0;
+    this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
 
     const cssWidth = gl.domElement.width;
     const cssHeight = gl.domElement.height;
-    const targetWidth = moving ? source.width : cssWidth;
-    const targetHeight = moving ? source.height : cssHeight;
-    this.ensureSceneTarget(targetWidth, targetHeight);
+    this.ensureSceneTarget(cssWidth, cssHeight);
 
     // Render the tonemapped PT result into an offscreen buffer so the post pass
     // can read it for bloom / god rays / lens flare.
