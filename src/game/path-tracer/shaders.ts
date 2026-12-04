@@ -244,10 +244,10 @@ const float SAMPLE_CLAMP = 1.5;
 // Removes isolated black speckle while real shadow edges keep their contrast.
 const float DARK_SAMPLE_LIFT = 0.5;
 // Water waves animate every frame. A long average would melt the ripples into a
-// blurred still image, but too short a memory lets the per-sample reflect/refract
-// choice show as coloured speckle. 1/10 keeps ripples moving while averaging the
+// blurred still image, but too short a memory lets the per-sample reflection
+// show as coloured speckle. 1/12 keeps ripples moving while averaging the
 // reflection noise away.
-const float WATER_MIN_BLEND = 1.0 / 10.0;
+const float WATER_MIN_BLEND = 1.0 / 12.0;
 
 out vec4 fragColor;
 
@@ -540,13 +540,13 @@ vec3 tracePath(vec3 origin, vec3 direction, out float primaryT, out bool primary
       // smoothly instead of pinning sharp coloured dots on the ripples.
       if (fromAbove && dot(rd, n) < 0.0) {
         vec3 hv = normalize(uLightDir - rd);
-        float glint = pow(max(dot(n, hv), 0.0), 120.0);
+        float glint = pow(max(dot(n, hv), 0.0), 90.0);
         if (glint > 1e-4 && !occluded(p + n * SHADOW_EPSILON, uLightDir, 1000.0)) {
-          radiance += throughput * uLightColor * glint * 1.4;
+          radiance += throughput * uLightColor * glint * 1.0;
         }
         vec3 reflDir0 = reflect(rd, n);
-        float sunSpec = pow(max(dot(reflDir0, uLightDir), 0.0), 40.0);
-        radiance += throughput * uLightColor * sunSpec * 0.2;
+        float sunSpec = pow(max(dot(reflDir0, uLightDir), 0.0), 28.0);
+        radiance += throughput * uLightColor * sunSpec * 0.15;
       }
 
       // Deterministic split instead of a random reflect-or-refract pick: the
@@ -757,7 +757,7 @@ vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSi
   float centerWater = gbufWater(p);
   float nSig = mix(normalSigma, 4.0, centerWater);
   float dSig = mix(depthSigma, max(depthSigma, 0.25), centerWater);
-  float cSig = mix(colorSigma, max(colorSigma, 1.2), centerWater);
+  float cSig = mix(colorSigma, max(colorSigma, 2.0), centerWater);
 
   vec3 sum = vec3(0.0);
   float weightSum = 0.0;
@@ -796,10 +796,11 @@ void main() {
     ivec2 p = ivec2(floor(vUv * uAccumSize));
     // Converge factor: 0 right after a (re)start, 1 when the view is settled.
     float f = clamp(uSamples / 96.0, 0.0, 1.0);
-    // Always keep a light spatial cleanup (radius never reaches 0) so residual
-    // chroma grain is averaged away even at full convergence. Kept to 2 (5x5)
-    // while noisy so the smoothing is smooth, never blocky.
-    int radius = uSamples < 24.0 ? 2 : 1;
+    // Water is a low-frequency surface, so it always gets the widest (7x7)
+    // smoothing: the reflection ripples average into each other and the coloured
+    // speckle disappears. Land/sky keep the light cleanup (never 0 -> not blocky).
+    float centerWater = gbufWater(p);
+    int radius = centerWater > 0.5 ? 3 : (uSamples < 24.0 ? 2 : 1);
     // Loose filters while noisy (average freely across neighbours), tightening as
     // the image converges so edges stay crisp once there is little noise to hide.
     float normalSigma = mix(0.7, 0.14, f);
