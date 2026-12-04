@@ -10,6 +10,9 @@ const SAMPLES_PER_FRAME = 1;
 // Once converged, only water scenes keep tracing; a single sample per frame keeps
 // the waves moving without paying the full per-frame cost.
 const SAMPLES_WHEN_CONVERGED = 1;
+// With water on and the camera still, the reflection needs more samples per frame
+// to lose its grain. traceShare still throttles this when frames run long.
+const SAMPLES_WHEN_WATER_CONVERGED = 3;
 // Trace work is throttled so the frame time stays near 60 FPS. When frames run
 // long, each frame earns only the fraction of a sample the budget allows.
 const TARGET_FRAME_SECONDS = 1 / 60;
@@ -320,7 +323,9 @@ class VoxelPathTracer {
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
     const converged = this.samples >= this.maxSamples;
-    const samplesWanted = converged ? SAMPLES_WHEN_CONVERGED : SAMPLES_PER_FRAME;
+    const samplesWanted = converged
+      ? settings.water ? SAMPLES_WHEN_WATER_CONVERGED : SAMPLES_WHEN_CONVERGED
+      : SAMPLES_PER_FRAME;
     this.traceCredit += samplesWanted * this.traceShare();
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
