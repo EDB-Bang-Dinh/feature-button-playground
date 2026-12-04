@@ -29,8 +29,12 @@ const CAMERA_SETTLE_SECONDS = 0.18;
 const SAMPLE_CLAMP = 1.5;
 // While the camera moves the picture is traced at this fraction of the normal
 // resolution. A full resolution trace per frame is what made the rotation
-// stutter; a small image that is reprojected every frame stays fluid.
-const MOVING_RESOLUTION_SCALE = 0.4;
+// stutter; a smaller image that is reprojected every frame stays fluid.
+const MOVING_RESOLUTION_SCALE = 0.6;
+// The fresh sample always keeps this share of the picture while moving. Without
+// it the accumulation would keep more and more of the reprojected history and
+// the image would lag behind the camera as a smear.
+const MOVING_MIN_BLEND = 0.35;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
@@ -342,7 +346,12 @@ class VoxelPathTracer {
       this.bouncesEffective = settings.ptMaxBounces;
       this.writeUniforms(camera, settings, width, depth, settings.ptMaxBounces);
       this.renderGuide(gl);
-      this.traceSample(gl, 1 / (this.samples + 1), WATER_MIN_BLEND, true);
+      this.traceSample(
+        gl,
+        Math.max(1 / (this.samples + 1), MOVING_MIN_BLEND),
+        WATER_MIN_BLEND,
+        true,
+      );
       this.traceCredit = 1;
       this.present(gl, camera, settings, true);
       return "settling";

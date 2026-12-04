@@ -814,7 +814,7 @@ void main() {
     // While moving only one fresh sample per frame reaches the buffer, so the
     // wide 7x7 filter is used for everything: the grain of a single sample is
     // much stronger than the loss of detail in a moving picture.
-    int radius = centerWater > 0.5 ? 3 : (uMoving > 0.5 ? 3 : (uSamples < 24.0 ? 2 : 1));
+    int radius = centerWater > 0.5 ? 3 : (uMoving > 0.5 ? 2 : (uSamples < 24.0 ? 2 : 1));
     // Loose filters while noisy (average freely across neighbours), tightening as
     // the image converges so edges stay crisp once there is little noise to hide.
     float normalSigma = mix(0.7, 0.14, f);
