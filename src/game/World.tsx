@@ -269,9 +269,9 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   };
 
   useFrame((_, delta) => {
-    if (spinRef.current !== null && ++spinRef.current > 200) {
+    if (spinRef.current !== null && ++spinRef.current > 600) {
       camera.rotation.order = "YXZ";
-      camera.rotation.y += 0.02;
+      camera.rotation.y += 0.004;
     }
     if (!active.current && !document.pointerLockElement) return;
     const dt = Math.min(delta, 0.05);
