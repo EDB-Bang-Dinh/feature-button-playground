@@ -167,6 +167,11 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   const forward = useMemo(() => new THREE.Vector3(), []);
   const right = useMemo(() => new THREE.Vector3(), []);
   const movement = useMemo(() => new THREE.Vector3(), []);
+  const spinRef = useRef<number | null>(
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).has("spin")
+      ? performance.now() / 1000
+      : null,
+  );
 
   useEffect(() => {
     camera.rotation.order = "YXZ";
@@ -264,6 +269,10 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   };
 
   useFrame((_, delta) => {
+    if (spinRef.current !== null && performance.now() / 1000 - spinRef.current > 8) {
+      camera.rotation.order = "YXZ";
+      camera.rotation.y += 0.02;
+    }
     if (!active.current && !document.pointerLockElement) return;
     const dt = Math.min(delta, 0.05);
     const activeKeys = keys.current;
