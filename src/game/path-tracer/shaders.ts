@@ -783,7 +783,7 @@ void main() {
     }
   }
 
-  fragColor = vec4(clamp(color, vec3(0.0), vec3(64.0)), 1.0);
+  fragColor = vec4(max(texelFetch(uHistory, clamp(p, ivec2(0), mx), 0).rgb, vec3(0.0)), 1.0);
 }
 `;
 
