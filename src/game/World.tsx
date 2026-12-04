@@ -246,6 +246,12 @@ export function World() {
 
   const sunDir = useMemo(() => sunDirection(s.time), [s.time]);
   const sky = useMemo(() => skyColor(sunDir.y, s.weather), [sunDir.y, s.weather]);
+  // While path tracing is on, the scene is only rendered during camera motion
+  // (the tracer owns the frame otherwise). In that phase the scene has to look
+  // like the path-traced image: sky gradient, clouds, fog and a reflective,
+  // transparent water surface.
+  const rasterLook = !s.pathTracing || s.pathTracingStatus !== "active";
+  const preview = s.pathTracing;
   const dim = s.weather === "storm" ? 0.2 : s.weather === "clear" ? 1 : 0.45;
 
   const cloudU = useMemo(() => ({ uTime: { value: 0 }, uDensity: { value: 0.5 }, uBright: { value: 1 }, uSpeed: { value: 1 }, uSunCol: { value: new THREE.Color() }, uShade: { value: new THREE.Color() } }), []);
@@ -281,7 +287,11 @@ export function World() {
 
   useFrame((_, dRaw) => {
     const dt = Math.min(dRaw, 0.05); clock.current += dt; const t = clock.current; const g = useGame.getState();
-    if (g.water && !g.pathTracing) {
+    // While the tracer owns the frame the scene is not rendered at all, so the
+    // animated parts of it can stay frozen. During the raster preview (camera
+    // moving) the scene is drawn, so they have to keep moving.
+    const rasterPhase = !g.pathTracing || g.pathTracingStatus !== "active";
+    if (g.water && rasterPhase) {
       waterTextureTick.current += dt;
       if (waterTextureTick.current >= 1 / 24) {
         waterTextureTick.current %= 1 / 24;
@@ -303,8 +313,8 @@ export function World() {
         baseline = Float32Array.from(position.array as ArrayLike<number>);
         geometry.userData["baseline"] = baseline;
       }
-      if (!(g.pathTracing && geometry.userData["pathTraceWaves"])) {
-        const phase = g.pathTracing ? t * 0.8 : t * (1.1 + g.windStrength * 0.5);
+      if (rasterPhase) {
+        const phase = t * (1.1 + g.windStrength * 0.5);
         for (let i = 0; i < position.count; i++) {
           const x = baseline[i * 3]!;
           const z = -baseline[i * 3 + 1]!;
@@ -319,7 +329,6 @@ export function World() {
         }
         position.needsUpdate = true;
         geometry.computeVertexNormals();
-        if (g.pathTracing) geometry.userData["pathTraceWaves"] = true;
       }
     }
     const day = sunDir.y > 0; const lightDir = day ? sunDir : sunDir.clone().negate();
@@ -331,15 +340,15 @@ export function World() {
       sun.current.castShadow = g.shadows; sun.current.shadow.radius = g.shadowSoftness; sun.current.shadow.blurSamples = 8;
     }
     if (hemi.current) { hemi.current.intensity = g.ambient * (0.25 + 0.75 * THREE.MathUtils.smoothstep(sunDir.y, -0.2, 0.2)) * g.exposure + flash.current * 3; hemi.current.color.copy(sky); }
-    if (!g.pathTracing && g.weather === "storm" && g.lightning && Math.random() < dt * 0.35) flash.current = 1;
-    if (g.pathTracing) flash.current = 0;
+    if (rasterPhase && g.weather === "storm" && g.lightning && Math.random() < dt * 0.35) flash.current = 1;
+    if (!rasterPhase) flash.current = 0;
     else flash.current *= Math.exp(-7 * dt);
     if (flashL.current) flashL.current.intensity = flash.current * 400;
     const nightF = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
-    const torchFlicker = g.pathTracing ? 0 : g.torchFlicker;
+    const torchFlicker = rasterPhase ? g.torchFlicker : 0;
     torchLights.current.forEach((l, i) => { if (l) l.intensity = (6 + 10 * nightF) * (1 - torchFlicker * 0.5 + torchFlicker * 0.5 * Math.sin(t * 13 + i * 7) * Math.sin(t * 7.3 + i)) * g.exposure; });
     U.grass.uTime.value = U.leaf.uTime.value = t;
-    const wind = g.pathTracing ? 0 : g.windStrength * (g.weather === "storm" ? 2 : 1);
+    const wind = rasterPhase ? g.windStrength * (g.weather === "storm" ? 2 : 1) : 0;
     U.grass.uWind.value = g.grassAnim ? wind : 0; U.leaf.uWind.value = g.leafAnim ? wind * 0.4 : 0;
     cloudU.uTime.value = t; cloudU.uSpeed.value = g.cloudSpeed * (1 + wind * 0.5); cloudU.uDensity.value = Math.min(1, g.cloudDensity + (g.weather === "clear" ? 0 : 0.35));
     cloudU.uBright.value = g.cloudBrightness * (0.15 + 0.85 * THREE.MathUtils.smoothstep(sunDir.y, -0.15, 0.2)) * (g.weather === "storm" ? 0.45 : 1) + flash.current;
@@ -352,7 +361,7 @@ export function World() {
     scene.background = sky;
   });
 
-  const precip = !s.pathTracing && s.weather !== "clear" && partCount > 0;
+  const precip = rasterLook && s.weather !== "clear" && partCount > 0;
   const showGod = s.godrays && sunMesh && sunDir.y > 0.02;
   const cloudPlanes: { position: [number, number, number]; rotation: number }[] = [
     { position: [0, s.cloudHeight + 15, -105], rotation: 0 },
@@ -363,21 +372,17 @@ export function World() {
   return (
     <>
       <FirstPersonMovement />
-      {!s.pathTracing && sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.88} turbidity={s.weather === "clear" ? 2 : 12} distance={4000} />}
-      {!s.pathTracing && s.stars && <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />}
+      {rasterLook && sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.88} turbidity={s.weather === "clear" ? 2 : 12} distance={4000} />}
+      {rasterLook && s.stars && <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />}
       <mesh ref={setSunMesh} position={sunDir.clone().multiplyScalar(220)}>
         <sphereGeometry args={[8, 16, 16]} />
-        {s.pathTracing
-          ? <meshStandardMaterial color={[3, 2.6, 1.8]} emissive="#fff1c2" emissiveIntensity={2.5} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />
-          : <meshBasicMaterial color={[3, 2.6, 1.8]} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />}
+        <meshBasicMaterial color={[3, 2.6, 1.8]} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />
       </mesh>
       <mesh position={sunDir.clone().multiplyScalar(-220)}>
         <sphereGeometry args={[5, 16, 16]} />
-        {s.pathTracing
-          ? <meshStandardMaterial color={[1.4, 1.5, 1.8]} emissive="#8ea9dc" emissiveIntensity={0.6} fog={false} />
-          : <meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />}
+        <meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />
       </mesh>
-      {!s.pathTracing && s.fog && <fogExp2 attach="fog" args={["#ffffff", s.fogDensity]} />}
+      {rasterLook && s.fog && <fogExp2 attach="fog" args={["#ffffff", s.fogDensity]} />}
       <hemisphereLight ref={hemi} groundColor="#3a3020" />
       <directionalLight ref={sun} castShadow shadow-bias={-0.0005} shadow-normalBias={0.05} shadow-camera-near={1} shadow-camera-far={200} />
       <pointLight ref={flashL} position={[10, 60, -10]} color="#cfd8ff" distance={0} decay={1} intensity={0} />
@@ -385,21 +390,11 @@ export function World() {
       {s.water && (
         <mesh ref={waterRef} position={[0, WATER + 0.08, 0]} rotation-x={-Math.PI / 2} receiveShadow>
           <planeGeometry args={[SIZE, SIZE, s.waterSegments, s.waterSegments]} />
-          {s.pathTracing ? (
-            <meshPhysicalMaterial
-              color={s.waterColor}
-              roughness={THREE.MathUtils.clamp(0.32 - s.reflection * 0.12 + (1 - s.waterOpacity) * 0.15, 0.035, 0.8)}
-              metalness={0.02}
-              clearcoat={THREE.MathUtils.clamp(0.35 + s.reflection * 0.35, 0, 1)}
-              clearcoatRoughness={THREE.MathUtils.clamp(0.08 + (1 - s.waterOpacity) * 0.25, 0.03, 0.5)}
-              normalMap={waterMaps.normal.texture}
-              normalScale={pathWaterNormalScale}
-            />
-          ) : (
+          {rasterLook ? (
             <MeshReflectorMaterial
               mirror={Math.min(s.reflection, 0.6)}
-              resolution={s.waterResolution}
-              blur={[48, 18]}
+              resolution={preview ? Math.min(s.waterResolution, 256) : s.waterResolution}
+              blur={preview ? [24, 10] : [48, 18]}
               mixBlur={0.3}
               mixStrength={Math.min(s.reflection * 0.8, 1.2)}
               depthScale={0.22}
@@ -415,24 +410,34 @@ export function World() {
               transparent
               opacity={s.waterOpacity}
             />
+          ) : (
+            <meshPhysicalMaterial
+              color={s.waterColor}
+              roughness={THREE.MathUtils.clamp(0.32 - s.reflection * 0.12 + (1 - s.waterOpacity) * 0.15, 0.035, 0.8)}
+              metalness={0.02}
+              clearcoat={THREE.MathUtils.clamp(0.35 + s.reflection * 0.35, 0, 1)}
+              clearcoatRoughness={THREE.MathUtils.clamp(0.08 + (1 - s.waterOpacity) * 0.25, 0.03, 0.5)}
+              normalMap={waterMaps.normal.texture}
+              normalScale={pathWaterNormalScale}
+            />
           )}
         </mesh>
       )}
-      {!s.pathTracing && s.clouds && cloudPlanes.map(({ position, rotation }, index) => (
+      {rasterLook && s.clouds && cloudPlanes.map(({ position, rotation }, index) => (
         <mesh key={index} position={position} rotation-y={rotation}>
           <planeGeometry args={[320, 80]} />
           <shaderMaterial vertexShader="varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }" fragmentShader={cloudFrag} uniforms={cloudU} transparent depthWrite={false} side={THREE.DoubleSide} />
         </mesh>
       ))}
       {precip && <points geometry={partGeo}><shaderMaterial vertexShader={partVert} fragmentShader={partFrag} uniforms={partU} transparent depthWrite={false} /></points>}
-      {!s.pathTracing && s.fireflies && <points geometry={flyGeo}><shaderMaterial vertexShader={flyVert} fragmentShader={flyFrag} uniforms={flyU} transparent depthWrite={false} blending={THREE.AdditiveBlending} /></points>}
+      {rasterLook && s.fireflies && <points geometry={flyGeo}><shaderMaterial vertexShader={flyVert} fragmentShader={flyFrag} uniforms={flyU} transparent depthWrite={false} blending={THREE.AdditiveBlending} /></points>}
       {s.torches && TORCHES.map(([x, z], i) => { const y = Math.max(height(x, z), WATER) + 1; return (
         <group key={i} position={[x, y, z]}>
           <mesh position={[0, 0.1, 0]} castShadow><boxGeometry args={[0.15, 0.8, 0.15]} /><meshStandardMaterial color="#6b4a2b" /></mesh>
           <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.55, 0.55, 0.55]} />
-            {s.pathTracing
-              ? <meshStandardMaterial color={[4, 1.4, 0.5]} emissive="#ff5a2a" emissiveIntensity={6} />
-              : <meshBasicMaterial color={[4, 1.4, 0.5]} />}
+            {preview
+              ? <meshBasicMaterial color={[4, 1.4, 0.5]} />
+              : <meshStandardMaterial color={[4, 1.4, 0.5]} emissive="#ff5a2a" emissiveIntensity={6} />}
           </mesh>
           <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ff6a30" distance={16} decay={1.6} />
         </group>); })}

@@ -193,6 +193,8 @@ class VoxelPathTracer {
     uBloomIntensity: { value: 0.4 },
     uGodrays: { value: 1 },
     uFlare: { value: 1 },
+    uSourceHdr: { value: 0 },
+    uRayLod: { value: 0 },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -213,6 +215,7 @@ class VoxelPathTracer {
   private targets: THREE.WebGLRenderTarget[] = [];
   private gbuffer: THREE.WebGLRenderTarget | null = null;
   private sceneTarget: THREE.WebGLRenderTarget | null = null;
+  private rasterTarget: THREE.WebGLRenderTarget | null = null;
   private readonly sunWorld = new THREE.Vector3();
   private readonly sunView = new THREE.Vector3();
   private current = 0;
@@ -304,9 +307,10 @@ class VoxelPathTracer {
 
       // Reprojecting old path-traced pixels during camera motion caused trails,
       // noise and large smeared patches. Keep the current raster view on screen
-      // until the camera settles, then trace a fresh image from that view.
-      gl.setRenderTarget(null);
-      gl.render(scene, camera);
+      // until the camera settles, then trace a fresh image from that view. The
+      // raster view goes through the same post pass, so god rays, bloom and the
+      // water reflections stay visible while moving.
+      this.presentRaster(gl, scene, camera, settings);
       return "settling";
     }
 
@@ -396,6 +400,8 @@ class VoxelPathTracer {
     this.gbuffer = null;
     this.sceneTarget?.dispose();
     this.sceneTarget = null;
+    this.rasterTarget?.dispose();
+    this.rasterTarget = null;
   }
 
   private ensureTargets(width: number, depth: number) {
@@ -534,12 +540,34 @@ class VoxelPathTracer {
     const t = this.sceneTarget;
     if (t && t.width === width && t.height === height) return;
     t?.dispose();
+    // Mipmaps: the god-ray march reads a blurred mip of this buffer, otherwise
+    // single hot pixels of the sky get stretched into blocky shafts.
     this.sceneTarget = new THREE.WebGLRenderTarget(width, height, {
       type: THREE.UnsignedByteType,
       format: THREE.RGBAFormat,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      magFilter: THREE.LinearFilter,
+      generateMipmaps: true,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
+  }
+
+  private ensureRasterTarget(width: number, height: number) {
+    const t = this.rasterTarget;
+    if (t && t.width === width && t.height === height) return;
+    t?.dispose();
+    // Depth buffer needed: the raster preview renders the real 3D scene.
+    // Half float keeps the HDR values of the sky and the torch flames; three
+    // skips tone mapping when rendering into a target, the post pass does it.
+    this.rasterTarget = new THREE.WebGLRenderTarget(width, height, {
+      type: THREE.HalfFloatType,
+      format: THREE.RGBAFormat,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
-      depthBuffer: false,
+      // Multisampling keeps the edges of the terrain smooth while moving.
+      samples: 4,
+      depthBuffer: true,
       stencilBuffer: false,
     });
   }
@@ -562,7 +590,23 @@ class VoxelPathTracer {
     gl.setRenderTarget(this.sceneTarget);
     gl.render(this.displayScene, this.quadCamera);
 
-    // Sun position in screen space (drives god rays + lens flare).
+    this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight, 0, 2.0);
+
+    gl.setRenderTarget(null);
+    gl.render(this.postScene, this.quadCamera);
+  }
+
+  // Shared setup for the screen-space post pass: the sun position in screen
+  // space drives god rays and the lens flare.
+  private applyPostUniforms(
+    camera: THREE.PerspectiveCamera,
+    s: Settings,
+    source: THREE.Texture,
+    cssWidth: number,
+    cssHeight: number,
+    sourceHdr: number,
+    rayLod: number,
+  ) {
     const sunDir = sunDirection(s.time);
     this.sunWorld.copy(camera.position).addScaledVector(sunDir, 500);
     camera.updateMatrixWorld();
@@ -571,7 +615,7 @@ class VoxelPathTracer {
     const inFront = this.sunView.z < 0;
     this.sunWorld.project(camera);
     const pu = this.postUniforms;
-    pu.uPT.value = this.sceneTarget!.texture;
+    pu.uPT.value = source;
     pu.uResolution.value.set(cssWidth, cssHeight);
     pu.uSunScreen.value.set(this.sunWorld.x * 0.5 + 0.5, this.sunWorld.y * 0.5 + 0.5);
     pu.uSunVisible.value = inFront && sunDir.y > -0.05 ? 1 : 0;
@@ -583,7 +627,28 @@ class VoxelPathTracer {
     // streaky specks). Only hidden when the sun is behind the camera.
     pu.uGodrays.value = s.godrays ? 1 : 0;
     pu.uFlare.value = s.godrays ? 1 : 0;
+    pu.uSourceHdr.value = sourceHdr;
+    pu.uRayLod.value = rayLod;
+  }
 
+  // While the camera moves there is no path-traced frame to show, so the scene
+  // is rendered the classic way - but it still goes through the same post pass,
+  // so god rays, bloom and the lens flare are present while moving instead of
+  // disappearing until the view settles.
+  private presentRaster(
+    gl: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    s: Settings,
+  ) {
+    const cssWidth = gl.domElement.width;
+    const cssHeight = gl.domElement.height;
+    this.ensureRasterTarget(cssWidth, cssHeight);
+    gl.setRenderTarget(this.rasterTarget);
+    // Clear explicitly: the depth buffer has to start empty for the scene render.
+    gl.clear(true, true, false);
+    gl.render(scene, camera);
+    this.applyPostUniforms(camera, s, this.rasterTarget!.texture, cssWidth, cssHeight, 1, 0);
     gl.setRenderTarget(null);
     gl.render(this.postScene, this.quadCamera);
   }

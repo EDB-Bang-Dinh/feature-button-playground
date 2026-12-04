@@ -832,20 +832,54 @@ uniform float uBloom;
 uniform float uBloomIntensity;
 uniform float uGodrays;
 uniform float uFlare;
+// 1 when the source texture holds linear HDR colour (the raster preview while the
+// camera moves): the pass tonemaps and encodes it, like the DISPLAY pass does
+// for the path-traced image. The path-traced source is already encoded.
+uniform float uSourceHdr;
+// Mip level of the source used for the god-ray march. The shafts are a stretched
+// copy of the bright area around the sun, so a blurred mip keeps single hot
+// pixels from turning into blocky streaks.
+uniform float uRayLod;
 in vec2 vUv;
 out vec4 fragColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
+vec3 acesFilm(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+vec3 encodeSource(vec3 c) {
+  if (uSourceHdr > 0.5) {
+    c = acesFilm(max(c, vec3(0.0)));
+    c = pow(c, vec3(1.0 / 2.2));
+  }
+  return c;
+}
+
+vec3 sampleSource(vec2 uv) {
+  return encodeSource(texture(uPT, uv).rgb);
+}
+
 vec3 brightPass(vec2 uv) {
-  vec3 c = texture(uPT, uv).rgb;
+  vec3 c = sampleSource(uv);
   float b = smoothstep(0.62, 0.98, luma(c));
+  return c * b;
+}
+
+// Softer, wider bright source for the god rays, read from a blurred mip. The
+// tight threshold of the bloom pass picks up single hot pixels of the sky and
+// clouds; stretching those along the ray is what turns the shafts into blocky
+// pixel streaks.
+vec3 rayBright(vec2 uv) {
+  vec3 c = encodeSource(textureLod(uPT, uv, uRayLod).rgb);
+  float b = smoothstep(0.45, 0.92, luma(c));
   return c * b;
 }
 
 void main() {
   float aspect = uResolution.x / max(uResolution.y, 1.0);
-  vec3 base = texture(uPT, vUv).rgb;
+  vec3 base = sampleSource(vUv);
 
   // Bloom: golden-angle spiral blur of the bright pass.
   vec3 bloom = vec3(0.0);
@@ -862,6 +896,9 @@ void main() {
   }
 
   // God rays: march from the pixel toward the sun, accumulating bright taps.
+  // Two taps per step (the second half a step further along the ray) smooth the
+  // high frequency detail along the ray, so the shafts stay smooth instead of
+  // showing individual pixels.
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
     vec2 delta = (uSunScreen - vUv) / 16.0;
@@ -869,7 +906,11 @@ void main() {
     float illum = 1.0;
     for (int i = 0; i < 16; i++) {
       uv += delta;
-      if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) rays += brightPass(uv) * illum;
+      if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+        vec3 a = rayBright(uv);
+        vec3 b = rayBright(uv + delta * 0.5);
+        rays += (a + b) * 0.5 * illum;
+      }
       illum *= 0.88;
     }
     rays /= 16.0;
