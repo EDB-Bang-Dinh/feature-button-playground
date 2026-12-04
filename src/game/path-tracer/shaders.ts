@@ -698,6 +698,95 @@ void main() {
 }
 `;
 
+// Reprojection pass: shows the converged path-traced picture from a new camera
+// without tracing a single sample. The guide buffer holds the surface distance
+// of the current view, the world position of that surface is projected into the
+// camera the accumulation was made with and the history is read there. The
+// result has exactly the quality of the settled picture, it just follows the
+// camera.
+export const REPROJECT_FRAGMENT = /* glsl */ `
+precision highp float;
+uniform sampler2D uHistory;
+uniform sampler2D uGBuffer;
+uniform vec2 uAccumSize;
+uniform vec3 uCamPos;
+uniform vec3 uCamForward;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uTanHalfFov;
+uniform float uAspect;
+uniform vec3 uHistCamPos;
+uniform vec3 uHistCamForward;
+uniform vec3 uHistCamRight;
+uniform vec3 uHistCamUp;
+uniform float uHistTanHalfFov;
+uniform float uHistAspect;
+in vec2 vUv;
+out vec4 fragColor;
+
+const float GBUF_DEPTH_MAX = 110.0;
+const float DEPTH_RANGE = 400.0;
+
+vec4 fetchHistory(vec2 uv) {
+  vec2 px = uv * uAccumSize - 0.5;
+  ivec2 i = ivec2(floor(px));
+  vec2 f = fract(px);
+  ivec2 mx = ivec2(uAccumSize) - 1;
+  ivec2 i0 = clamp(i, ivec2(0), mx);
+  ivec2 i1 = clamp(i + ivec2(1), ivec2(0), mx);
+  ivec2 i2 = clamp(i + ivec2(0, 1), ivec2(0), mx);
+  ivec2 i3 = clamp(i + ivec2(1, 1), ivec2(0), mx);
+  vec4 a = texelFetch(uHistory, i0, 0);
+  vec4 b = texelFetch(uHistory, i1, 0);
+  vec4 c = texelFetch(uHistory, i2, 0);
+  vec4 d = texelFetch(uHistory, i3, 0);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+void main() {
+  ivec2 p = ivec2(floor(vUv * uAccumSize));
+  ivec2 mx = ivec2(uAccumSize) - 1;
+  ivec2 gsize = textureSize(uGBuffer, 0);
+  vec3 g = texelFetch(uGBuffer, clamp(p, ivec2(0), gsize - ivec2(1)), 0).rgb;
+  // A guide value of 1 means "nothing was hit", the sky.
+  bool sky = g.z >= 0.999;
+  float dist = sky ? 4000.0 : g.z * GBUF_DEPTH_MAX;
+
+  vec2 ndc = (vec2(p) + 0.5) / uAccumSize * 2.0 - 1.0;
+  vec3 dir = normalize(
+    uCamForward + ndc.x * uTanHalfFov * uAspect * uCamRight + ndc.y * uTanHalfFov * uCamUp
+  );
+  vec3 world = uCamPos + dir * dist;
+  vec3 rel = world - uHistCamPos;
+  float z = dot(rel, uHistCamForward);
+
+  // Fallback for areas the history does not cover: the content the old view
+  // had at the same spot. It is only visible where the camera reveals
+  // something new.
+  vec3 color = max(texelFetch(uHistory, clamp(p, ivec2(0), mx), 0).rgb, vec3(0.0));
+
+  if (z > 1e-3) {
+    float nx = dot(rel, uHistCamRight) / (z * uHistTanHalfFov * uHistAspect);
+    float ny = dot(rel, uHistCamUp) / (z * uHistTanHalfFov);
+    vec2 uv = vec2(nx, ny) * 0.5 + 0.5;
+    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+      vec4 h = fetchHistory(uv);
+      bool usable = sky;
+      if (!sky) {
+        // The stored distance belongs to the camera the history was made with.
+        // A different distance means the history holds another surface here.
+        float prevDist = h.a * DEPTH_RANGE;
+        float curDist = length(rel);
+        usable = abs(prevDist - curDist) <= max(2.0, curDist * 0.05);
+      }
+      if (usable) color = max(h.rgb, vec3(0.0));
+    }
+  }
+
+  fragColor = vec4(clamp(color, vec3(0.0), vec3(64.0)), 1.0);
+}
+`;
+
 // Final composite: optional edge-aware (normal + depth guided) denoiser, then
 // ACES filmic tonemap and gamma encode to sRGB. GLSL3 for textureSize().
 export const DISPLAY_FRAGMENT = /* glsl */ `

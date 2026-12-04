@@ -4,7 +4,14 @@ import * as THREE from "three";
 import { useGame, usePTStats, type Settings } from "../settings";
 import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
 import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
-import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, POST_FRAGMENT, TRACE_FRAGMENT } from "./shaders";
+import {
+  DISPLAY_FRAGMENT,
+  FULLSCREEN_VERTEX,
+  GBUF_FRAGMENT,
+  POST_FRAGMENT,
+  REPROJECT_FRAGMENT,
+  TRACE_FRAGMENT,
+} from "./shaders";
 
 const SAMPLES_PER_FRAME = 1;
 // Once converged, only water scenes keep tracing; a single sample per frame keeps
@@ -27,15 +34,6 @@ const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.18;
 const SAMPLE_CLAMP = 1.5;
-// While the camera moves the picture is traced at this fraction of the normal
-// resolution. A full resolution trace per frame is what made the rotation
-// stutter; a smaller image that is reprojected every frame stays fluid.
-const MOVING_RESOLUTION_SCALE = 0.65;
-// The fresh sample always keeps this share of the picture while moving. It is
-// the weight of one sample in the temporal window: with a small window the
-// picture follows the camera quickly but stays grainy, with a large window it
-// is clean but lags behind as a smear.
-const MOVING_MIN_BLEND = 0.15;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
@@ -176,6 +174,33 @@ class VoxelPathTracer {
     depthWrite: false,
   });
 
+  private readonly resolveUniforms = {
+    uHistory: { value: null as THREE.Texture | null },
+    uGBuffer: { value: null as THREE.Texture | null },
+    uAccumSize: { value: new THREE.Vector2(1, 1) },
+    uCamPos: { value: new THREE.Vector3() },
+    uCamForward: { value: new THREE.Vector3() },
+    uCamRight: { value: new THREE.Vector3() },
+    uCamUp: { value: new THREE.Vector3() },
+    uTanHalfFov: { value: 1 },
+    uAspect: { value: 1 },
+    uHistCamPos: { value: new THREE.Vector3() },
+    uHistCamForward: { value: new THREE.Vector3() },
+    uHistCamRight: { value: new THREE.Vector3() },
+    uHistCamUp: { value: new THREE.Vector3() },
+    uHistTanHalfFov: { value: 1 },
+    uHistAspect: { value: 1 },
+  };
+
+  private readonly resolve = new THREE.ShaderMaterial({
+    uniforms: this.resolveUniforms,
+    vertexShader: FULLSCREEN_VERTEX,
+    fragmentShader: REPROJECT_FRAGMENT,
+    glslVersion: THREE.GLSL3,
+    depthTest: false,
+    depthWrite: false,
+  });
+
   private readonly displayUniforms = {
     uAccum: { value: null as THREE.Texture | null },
     uGBuffer: { value: null as THREE.Texture | null },
@@ -220,12 +245,23 @@ class VoxelPathTracer {
   private readonly quad = new THREE.BufferGeometry();
   private readonly traceScene: THREE.Scene;
   private readonly gbufScene: THREE.Scene;
+  private readonly resolveScene: THREE.Scene;
   private readonly displayScene: THREE.Scene;
   private readonly postScene: THREE.Scene;
   private readonly quadCamera = new THREE.Camera();
   private targets: THREE.WebGLRenderTarget[] = [];
   private gbuffer: THREE.WebGLRenderTarget | null = null;
   private sceneTarget: THREE.WebGLRenderTarget | null = null;
+  private resolveTarget: THREE.WebGLRenderTarget | null = null;
+  // Camera the accumulation was made with. While the camera moves the picture
+  // is reprojected from this view instead of tracing new samples.
+  private readonly historyCamPos = new THREE.Vector3();
+  private readonly historyCamForward = new THREE.Vector3();
+  private readonly historyCamRight = new THREE.Vector3();
+  private readonly historyCamUp = new THREE.Vector3();
+  private historyTanHalfFov = 1;
+  private historyAspect = 1;
+  private hasHistoryCam = false;
   private readonly sunWorld = new THREE.Vector3();
   private readonly sunView = new THREE.Vector3();
   private current = 0;
@@ -264,6 +300,7 @@ class VoxelPathTracer {
     this.quad.setAttribute("position", new THREE.BufferAttribute(QUAD_VERTICES, 3));
     this.traceScene = createQuadScene(this.quad, this.trace);
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
+    this.resolveScene = createQuadScene(this.quad, this.resolve);
     this.displayScene = createQuadScene(this.quad, this.display);
     this.postScene = createQuadScene(this.quad, this.post);
   }
@@ -309,20 +346,20 @@ class VoxelPathTracer {
       this.reset();
     }
 
-    // While the camera moves the picture stays path traced, but it is traced at
-    // a fraction of the resolution and with a single sample per frame. The
-    // history is reprojected into the new view, so the image follows the camera
-    // instead of smearing, and the cheap frame keeps the rotation fluid.
+    // While the camera moves no sample is traced at all. The converged picture
+    // is reprojected into the new view instead, so the moving image has exactly
+    // the quality of the settled one and the frame costs almost nothing.
     const moving = this.settledSeconds < CAMERA_SETTLE_SECONDS;
     if (moving !== this.moving) {
       this.moving = moving;
-      // The moving picture is traced into its own (smaller) buffers, so the
-      // accumulation starts again from a fresh sample.
-      this.samples = 0;
-      this.reportSamples(true);
-      // Trace a fresh sample right after the camera comes to rest instead of
-      // waiting for the throttle to earn one.
-      this.traceCredit = 1;
+      if (!moving) {
+        // The camera came to rest: start a fresh accumulation for the new view.
+        this.samples = 0;
+        this.reportSamples(true);
+        // Trace a fresh sample right away instead of waiting for the throttle
+        // to earn one.
+        this.traceCredit = 1;
+      }
     }
 
     if (moving) {
@@ -334,27 +371,22 @@ class VoxelPathTracer {
     }
 
     if (moving) {
-      // The moving picture is traced small and reprojected into the new view:
-      // one cheap sample per frame instead of a full resolution trace, so the
-      // rotation stays fluid while the image still follows the camera.
-      const { width, height: depth } = computeRenderSize(
-        cssWidth,
-        cssHeight,
-        settings.ptResolutionScale * MOVING_RESOLUTION_SCALE,
-      );
+      const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, settings.ptResolutionScale);
       this.ensureTargets(width, depth);
       this.maxSamples = settings.ptMaxSamples;
       this.bouncesEffective = settings.ptMaxBounces;
       this.writeUniforms(camera, settings, width, depth, settings.ptMaxBounces);
       this.renderGuide(gl);
-      this.traceSample(
-        gl,
-        Math.max(1 / (this.samples + 1), MOVING_MIN_BLEND),
-        WATER_MIN_BLEND,
-        true,
-      );
-      this.traceCredit = 1;
-      this.present(gl, camera, settings, true);
+      if (this.hasHistoryCam) {
+        // No sample is traced: the converged picture is reprojected into the
+        // new view, so the moving image has the same quality as the settled one.
+        this.renderResolve(gl);
+        this.present(gl, camera, settings, true);
+      } else {
+        // Nothing has been traced yet, so there is no picture to reproject.
+        this.traceSample(gl, 1, WATER_MIN_BLEND);
+        this.present(gl, camera, settings, false);
+      }
       return "settling";
     }
 
@@ -422,6 +454,7 @@ class VoxelPathTracer {
     this.volume.dispose();
     this.trace.dispose();
     this.gbuf.dispose();
+    this.resolve.dispose();
     this.display.dispose();
     this.post.dispose();
     this.quad.dispose();
@@ -431,6 +464,8 @@ class VoxelPathTracer {
     this.gbuffer = null;
     this.sceneTarget?.dispose();
     this.sceneTarget = null;
+    this.resolveTarget?.dispose();
+    this.resolveTarget = null;
   }
 
   private ensureTargets(width: number, depth: number) {
@@ -541,6 +576,40 @@ class VoxelPathTracer {
     gl.render(this.gbufScene, this.quadCamera);
   }
 
+  // Reprojects the converged accumulation into the current view. No sample is
+  // traced, so the picture keeps the sharpness and the cleanliness of the
+  // settled image while the camera moves.
+  private renderResolve(gl: THREE.WebGLRenderer) {
+    if (!this.gbuffer || !this.hasHistoryCam) return;
+    const accum = this.targets[this.current]!;
+    if (
+      !this.resolveTarget ||
+      this.resolveTarget.width !== accum.width ||
+      this.resolveTarget.height !== accum.height
+    ) {
+      this.resolveTarget?.dispose();
+      this.resolveTarget = createFloatTarget(accum.width, accum.height);
+    }
+    const u = this.resolveUniforms;
+    u.uHistory.value = accum.texture;
+    u.uGBuffer.value = this.gbuffer.texture;
+    u.uAccumSize.value.set(accum.width, accum.height);
+    u.uCamPos.value.copy(this.traceUniforms.uCamPos.value);
+    u.uCamForward.value.copy(this.traceUniforms.uCamForward.value);
+    u.uCamRight.value.copy(this.traceUniforms.uCamRight.value);
+    u.uCamUp.value.copy(this.traceUniforms.uCamUp.value);
+    u.uTanHalfFov.value = this.traceUniforms.uTanHalfFov.value;
+    u.uAspect.value = this.traceUniforms.uAspect.value;
+    u.uHistCamPos.value.copy(this.historyCamPos);
+    u.uHistCamForward.value.copy(this.historyCamForward);
+    u.uHistCamRight.value.copy(this.historyCamRight);
+    u.uHistCamUp.value.copy(this.historyCamUp);
+    u.uHistTanHalfFov.value = this.historyTanHalfFov;
+    u.uHistAspect.value = this.historyAspect;
+    gl.setRenderTarget(this.resolveTarget);
+    gl.render(this.resolveScene, this.quadCamera);
+  }
+
   private traceSample(
     gl: THREE.WebGLRenderer,
     blend: number,
@@ -560,6 +629,15 @@ class VoxelPathTracer {
     this.current = 1 - this.current;
     this.samples += 1;
     this.reportSamples(false);
+    // The accumulation now belongs to this camera: remember it so the moving
+    // picture can be reprojected from it.
+    this.historyCamPos.copy(this.traceUniforms.uCamPos.value);
+    this.historyCamForward.copy(this.traceUniforms.uCamForward.value);
+    this.historyCamRight.copy(this.traceUniforms.uCamRight.value);
+    this.historyCamUp.copy(this.traceUniforms.uCamUp.value);
+    this.historyTanHalfFov = this.traceUniforms.uTanHalfFov.value;
+    this.historyAspect = this.traceUniforms.uAspect.value;
+    this.hasHistoryCam = true;
   }
 
   private reportSamples(force: boolean) {
@@ -593,28 +671,21 @@ class VoxelPathTracer {
     s: Settings,
     moving = false,
   ) {
-    const accumulated = this.targets[this.current]!;
-    this.displayUniforms.uAccum.value = accumulated.texture;
+    // While moving the picture is the reprojected accumulation, which is
+    // already converged: it needs no denoiser and no resampling blur.
+    const source = moving && this.resolveTarget ? this.resolveTarget : this.targets[this.current]!;
+    this.displayUniforms.uAccum.value = source.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
-    this.displayUniforms.uAccumSize.value.set(accumulated.width, accumulated.height);
-    // While moving the filter has to stay wide: the reported sample count is
-    // capped so the denoiser keeps averaging instead of tightening up on a
-    // picture that is still changing.
-    this.displayUniforms.uSamples.value = moving ? Math.min(this.samples, 8) : this.samples;
-    // While moving the picture is built from a single small sample per frame,
-    // so the denoiser has to use its wide filter to hide the grain.
+    this.displayUniforms.uAccumSize.value.set(source.width, source.height);
+    this.displayUniforms.uSamples.value = this.samples;
     this.displayUniforms.uMoving.value = moving ? 1 : 0;
     this.displayUniforms.uExposure.value = s.exposure;
-    this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
+    this.displayUniforms.uDenoise.value = s.ptDenoiser && !moving ? 1 : 0;
 
     const cssWidth = gl.domElement.width;
     const cssHeight = gl.domElement.height;
-    // While moving the filtered picture is rendered at the (small) size of the
-    // accumulation and the post pass scales it up. The denoiser is the most
-    // expensive part of the frame, so running it on the small picture is what
-    // keeps the rotation smooth.
-    const targetWidth = moving ? accumulated.width : cssWidth;
-    const targetHeight = moving ? accumulated.height : cssHeight;
+    const targetWidth = moving ? source.width : cssWidth;
+    const targetHeight = moving ? source.height : cssHeight;
     this.ensureSceneTarget(targetWidth, targetHeight);
 
     // Render the tonemapped PT result into an offscreen buffer so the post pass
