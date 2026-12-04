@@ -312,7 +312,10 @@ class VoxelPathTracer {
     if (cameraMoved) {
       this.cameraAnchorPosition.copy(this.cameraPosition);
       this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
-      this.softReset();
+      // The accumulation is only invalidated once the camera settles: while it
+      // moves the finished frame stays on screen, so the sample counter must
+      // not drop to zero under the user's eyes.
+      this.settledSeconds = 0;
       // Remember the settled frame so it can stay on screen while moving and
       // be dissolved into the new view afterwards.
       if (this.hasFrame && !this.moving) {
@@ -417,13 +420,6 @@ class VoxelPathTracer {
     }
     this.samples = 0;
     this.reportSamples(true);
-  }
-
-  // A camera move invalidates the old view; restart only after the raster preview
-  // has remained still long enough to avoid carrying stale pixels into the trace.
-  private softReset() {
-    this.settledSeconds = 0;
-    this.clearSamples();
   }
 
   dispose() {
