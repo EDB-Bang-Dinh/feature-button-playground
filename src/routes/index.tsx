@@ -51,7 +51,7 @@ function Game() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-background">
-      <Canvas shadows="soft" camera={{ position: [10, 9.5, -10], rotation: [-0.1, 0, 0], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
+      <Canvas shadows="soft" camera={{ position: [14, 7.6, 14], rotation: [0, 0, 0], fov: 78, far: 2000 }} gl={{ antialias: true, powerPreference: "high-performance" }}
         onCreated={({ gl }) => gl.domElement.parentElement?.parentElement?.setAttribute("data-scene-ready", "1")}>
         <Suspense fallback={null}>
           <FpsCounter displayRef={fpsDisplayRef} />
@@ -70,7 +70,7 @@ function Game() {
         <span className="absolute h-px w-3 bg-white/90" />
       </div>
       <div className="pointer-events-none absolute bottom-4 left-4 rounded-md border border-white/20 bg-black/45 px-3 py-2 text-xs text-white/90 backdrop-blur-sm">
-        Nhấp để bắt đầu · WASD di chuyển · Space nhảy · chuột xoay góc nhìn
+        Nhấp vào cảnh để bắt đầu · WASD di chuyển · Shift chạy · ←→ xoay · Space nhảy · chuột xoay góc nhìn (kéo chuột nếu trình duyệt chặn pointer lock)
       </div>
       <Panel />
     </div>

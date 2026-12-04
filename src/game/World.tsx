@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
-import { MeshReflectorMaterial, PointerLockControls, Sky, Stars } from "@react-three/drei";
+import { MeshReflectorMaterial, Sky, Stars } from "@react-three/drei";
 import { EffectComposer, Bloom, N8AO, DepthOfField, GodRays, ChromaticAberration, Vignette, Noise, ToneMapping, HueSaturation, BrightnessContrast } from "@react-three/postprocessing";
 import { BlendFunction, ToneMappingMode } from "postprocessing";
 import * as THREE from "three";
@@ -157,16 +157,85 @@ void main(){ vec3 p = position + vec3(sin(uTime*0.6+aR*30.0), sin(uTime*1.3+aR*1
 const flyFrag = `uniform float uVis; varying float vB; void main(){ float a = smoothstep(0.5,0.0,length(gl_PointCoord-0.5)); gl_FragColor = vec4(vec3(1.6,1.4,0.4)*vB, a*vB*uVis); }`;
 
 const FirstPersonMovement = memo(function FirstPersonMovement() {
-  const { camera } = useThree();
+  const { camera, gl } = useThree();
   const keys = useRef(new Set<string>());
   const velocityY = useRef(0);
   const grounded = useRef(false);
+  const active = useRef(false);
+  const dragging = useRef(false);
+  const lastPointer = useRef({ x: 0, y: 0 });
   const forward = useMemo(() => new THREE.Vector3(), []);
   const right = useMemo(() => new THREE.Vector3(), []);
   const movement = useMemo(() => new THREE.Vector3(), []);
 
   useEffect(() => {
+    camera.rotation.order = "YXZ";
+    camera.rotation.set(-0.16, Math.PI * 0.25, 0);
+  }, [camera]);
+
+  useEffect(() => {
+    const el = gl.domElement;
+    const applyLook = (dx: number, dy: number) => {
+      camera.rotation.order = "YXZ";
+      camera.rotation.y -= dx * 0.0022;
+      camera.rotation.x = THREE.MathUtils.clamp(camera.rotation.x - dy * 0.0022, -1.35, 1.35);
+    };
+    const onDown = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      active.current = true;
+      dragging.current = true;
+      lastPointer.current = { x: event.clientX, y: event.clientY };
+      const el2 = document.activeElement;
+      if (el2 instanceof HTMLElement) el2.blur();
+      try {
+        const request = el.requestPointerLock() as unknown as Promise<void> | undefined;
+        request?.catch(() => {});
+      } catch {
+        /* trình duyệt chặn pointer lock: dùng kéo chuột để xoay */
+      }
+    };
+    const onMove = (event: PointerEvent) => {
+      const locked = document.pointerLockElement === el;
+      const dx = event.movementX || event.clientX - lastPointer.current.x;
+      const dy = event.movementY || event.clientY - lastPointer.current.y;
+      lastPointer.current = { x: event.clientX, y: event.clientY };
+      if (!locked && !dragging.current) return;
+      applyLook(dx, dy);
+    };
+    const onUp = () => {
+      dragging.current = false;
+    };
+    const onWindowDown = (event: PointerEvent) => {
+      active.current = event.target === el;
+    };
+    const onLockChange = () => {
+      if (document.pointerLockElement === el) active.current = true;
+    };
+    const onBlur = () => {
+      dragging.current = false;
+      active.current = false;
+      keys.current.clear();
+    };
+    el.addEventListener("pointerdown", onDown);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerdown", onWindowDown);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("pointerlockchange", onLockChange);
+    return () => {
+      el.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerdown", onWindowDown);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("pointerlockchange", onLockChange);
+    };
+  }, [camera, gl]);
+
+  useEffect(() => {
     const down = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.code)) event.preventDefault();
       keys.current.add(event.code);
     };
@@ -196,15 +265,21 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   };
 
   useFrame((_, delta) => {
-    if (!document.pointerLockElement) return;
+    if (!active.current && !document.pointerLockElement) return;
     const dt = Math.min(delta, 0.05);
-    const active = keys.current;
-    const forwardAmount = Number(active.has("KeyW") || active.has("ArrowUp")) - Number(active.has("KeyS") || active.has("ArrowDown"));
-    const sideAmount = Number(active.has("KeyD") || active.has("ArrowRight")) - Number(active.has("KeyA") || active.has("ArrowLeft"));
+    const activeKeys = keys.current;
+    const turn = Number(activeKeys.has("ArrowLeft")) - Number(activeKeys.has("ArrowRight"));
+    if (turn !== 0) {
+      camera.rotation.order = "YXZ";
+      camera.rotation.y += turn * dt * 1.9;
+    }
+    const forwardAmount = Number(activeKeys.has("KeyW") || activeKeys.has("ArrowUp")) - Number(activeKeys.has("KeyS") || activeKeys.has("ArrowDown"));
+    const sideAmount = Number(activeKeys.has("KeyD")) - Number(activeKeys.has("KeyA"));
     camera.getWorldDirection(forward).setY(0).normalize();
     right.crossVectors(forward, camera.up).normalize();
     movement.copy(forward).multiplyScalar(forwardAmount).addScaledVector(right, sideAmount);
-    if (movement.lengthSq() > 0) movement.normalize().multiplyScalar(dt * 5.5);
+    const sprint = activeKeys.has("ShiftLeft") || activeKeys.has("ShiftRight") ? 1.9 : 1;
+    if (movement.lengthSq() > 0) movement.normalize().multiplyScalar(dt * 5.5 * sprint);
 
     const feet = camera.position.y - 1.62;
     const x = THREE.MathUtils.clamp(camera.position.x + movement.x, -34, 34);
@@ -215,7 +290,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
     if (canStep && !collidesWithTree(camera.position.x, z, feet)) camera.position.z = z;
 
     const floor = height(Math.round(camera.position.x), Math.round(camera.position.z)) + 0.5;
-    if (grounded.current && active.has("Space")) {
+    if (grounded.current && activeKeys.has("Space")) {
       velocityY.current = 8;
       grounded.current = false;
     }
@@ -231,7 +306,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
     }
   });
 
-  return <PointerLockControls />;
+  return null;
 });
 
 export function World() {
