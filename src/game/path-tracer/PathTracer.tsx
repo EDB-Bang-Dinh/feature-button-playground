@@ -30,10 +30,16 @@ const CAMERA_SETTLE_SECONDS = 0.12;
 // into the accumulation instead of restarting it. The picture then reacts
 // within a frame or two and stays a path-traced image, so moving and standing
 // look the same.
-const MOVING_BLEND = 0.4;
+const MOVING_FRAME_WEIGHT = 0.5;
+// Fresh samples traced per frame while the camera moves. More samples per frame
+// means less noise in the moving picture, at the cost of a shorter frame rate.
+const MOVING_SAMPLES_PER_FRAME = 3;
+// Weight of the frame that reaches the water surface. The waves have to keep
+// moving while the camera moves, so the water follows the frame faster.
+const MOVING_WATER_FRAME_WEIGHT = 0.7;
 // Sample count reported to the denoiser while moving: a low value makes it
 // smooth the noisy moving image heavily.
-const MOVING_DISPLAY_SAMPLES = 8;
+const MOVING_DISPLAY_SAMPLES = 16;
 // Luminance clamp for a single sample. Lower while the camera moves, so a
 // firefly of the one fresh sample per frame does not stay on screen as a speck.
 const SAMPLE_CLAMP = 1.5;
@@ -73,6 +79,21 @@ function computeRenderSize(cssWidth: number, cssHeight: number, scale: number) {
     h = Math.max(1, Math.floor(h * f));
   }
   return { width: w, height: h };
+}
+
+// Per-sample blend weights for the samples of one frame. The samples are mixed
+// into the accumulation one after another, so a blend of 1/(H+i) makes every
+// sample of the frame end up with the same weight in the result, while the
+// history keeps the rest. total is the fraction of the picture the frame
+// replaces: the more samples the frame contains, the less noisy it is, but the
+// picture moves at the same speed.
+function equalWeights(count: number, total: number) {
+  const history = (count * (1 - total)) / Math.max(total, 1e-4);
+  const weights: number[] = [];
+  for (let i = 1; i <= count; i++) {
+    weights.push(1 / (history + i));
+  }
+  return weights;
 }
 
 function setVec3(target: THREE.Vector3, color: THREE.Color, scale = 1) {
@@ -346,18 +367,44 @@ class VoxelPathTracer {
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
     const converged = !moving && this.samples >= this.maxSamples;
-    const samplesWanted = moving
-      ? SAMPLES_PER_FRAME
-      : converged
-        ? settings.water ? SAMPLES_WHEN_WATER_CONVERGED : SAMPLES_WHEN_CONVERGED
-        : SAMPLES_PER_FRAME;
+    if (moving) {
+      // While the camera moves the sample budget is spent on the moving frame
+      // itself: more samples per frame mean a less noisy picture. The share
+      // still limits it when the frames get long, but a moving picture may take
+      // up to about three times the target frame time before it is throttled.
+      const movingShare = THREE.MathUtils.clamp(
+        (TARGET_FRAME_SECONDS * 3) / this.frameSecondsEma,
+        0.5,
+        1,
+      );
+      const planned = Math.max(
+        1,
+        Math.min(MOVING_SAMPLES_PER_FRAME, Math.round(MOVING_SAMPLES_PER_FRAME * movingShare)),
+      );
+      // The samples of one frame share a fixed weight equally, so the frame
+      // replaces the same fraction of the history no matter how many samples it
+      // contains. More samples then mean a less noisy picture, not a faster one.
+      const frameWeights = equalWeights(planned, MOVING_FRAME_WEIGHT);
+      // The water pixels blend at least as fast as the rest of the picture: the
+      // waves have to keep moving while the camera moves.
+      const waterWeights = equalWeights(planned, MOVING_WATER_FRAME_WEIGHT);
+      for (let i = 0; i < planned; i++) {
+        // Only the first sample of a frame may reproject: the later ones read a
+        // history that was already written for the current camera.
+        this.traceSample(gl, i === 0, frameWeights[i], waterWeights[i]);
+      }
+      this.present(gl, camera, settings);
+      return "settling";
+    }
+
+    const samplesWanted = converged
+      ? settings.water ? SAMPLES_WHEN_WATER_CONVERGED : SAMPLES_WHEN_CONVERGED
+      : SAMPLES_PER_FRAME;
     this.traceCredit += samplesWanted * this.traceShare();
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
-    const canTrace = moving || this.samples < this.maxSamples || settings.water;
-    const remaining = moving
-      ? Infinity
-      : this.samples < this.maxSamples ? this.maxSamples - this.samples : Infinity;
+    const canTrace = this.samples < this.maxSamples || settings.water;
+    const remaining = this.samples < this.maxSamples ? this.maxSamples - this.samples : Infinity;
     const planned = canTrace
       ? Math.min(Math.floor(this.traceCredit), remaining, MAX_TRACES_PER_FRAME)
       : 0;
@@ -366,21 +413,17 @@ class VoxelPathTracer {
     // water colour while the samples of that frame average each other. Without
     // this the effective blend grows with the sample count and the water gets
     // noisier, not cleaner.
-    this.traceUniforms.uWaterBlend.value = moving
-      ? MOVING_BLEND
-      : planned > 1
-        ? 1 - Math.pow(1 - WATER_MIN_BLEND, 1 / planned)
-        : WATER_MIN_BLEND;
+    const waterBlend = planned > 1
+      ? 1 - Math.pow(1 - WATER_MIN_BLEND, 1 / planned)
+      : WATER_MIN_BLEND;
     for (let i = 0; i < planned; i++) {
-      // Only the first sample of a frame may reproject: the later ones read a
-      // history that was already written for the current camera.
-      this.traceSample(gl, i === 0);
+      this.traceSample(gl, false, 1 / (this.samples + 1), waterBlend);
       this.traceCredit -= 1;
     }
     this.traceCredit = Math.min(this.traceCredit, 1);
 
     this.present(gl, camera, settings);
-    return this.moving ? "settling" : "active";
+    return "active";
   }
 
   private traceShare() {
@@ -524,27 +567,33 @@ class VoxelPathTracer {
     gl.render(this.gbufScene, this.quadCamera);
   }
 
-  private traceSample(gl: THREE.WebGLRenderer, allowReproject: boolean) {
+  private traceSample(
+    gl: THREE.WebGLRenderer,
+    allowReproject: boolean,
+    blend: number,
+    waterBlend: number,
+  ) {
     const read = this.targets[this.current]!;
     const write = this.targets[1 - this.current]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.jitterIndex++;
-    // While the camera moves the new sample is blended into the accumulation
+    // While the camera moves the new samples are blended into the accumulation
     // instead of replacing it: the picture follows the camera within a frame or
     // two and the noise of the single samples is averaged away. The history is
     // reprojected into the new view, so the smoothing survives the rotation
     // without smearing stale pixels.
     this.traceUniforms.uSampleClamp.value = this.moving ? MOVING_SAMPLE_CLAMP : SAMPLE_CLAMP;
-    this.traceUniforms.uBlend.value = this.moving ? MOVING_BLEND : 1 / (this.samples + 1);
+    this.traceUniforms.uBlend.value = blend;
+    this.traceUniforms.uWaterBlend.value = waterBlend;
     // Only the first sample of a frame may reproject: the later ones read a
     // history that was already written for the current camera.
     this.traceUniforms.uReproject.value = this.moving && allowReproject ? 1 : 0;
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
-    // While the camera moves the buffer only holds a two frame EMA, so it is not
-    // a real accumulation: the sample counter stays at zero until the view
-    // settles and the progressive refinement starts over.
+    // While the camera moves the buffer is a running average of the recent
+    // frames, not a real accumulation: the sample counter stays at zero until
+    // the view settles and the progressive refinement starts over.
     if (this.moving) return;
     this.samples += 1;
     this.reportSamples(false);
