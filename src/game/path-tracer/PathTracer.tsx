@@ -13,6 +13,12 @@ const SAMPLES_WHEN_CONVERGED = 1;
 // With water on and the camera still, the reflection needs more samples per frame
 // to lose its grain. traceShare still throttles this when frames run long.
 const SAMPLES_WHEN_WATER_CONVERGED = 3;
+// Fraction of the accumulated water colour that one frame may replace. The waves
+// keep moving, but not so fast that the reflection flickers.
+const WATER_MIN_BLEND = 1 / 12;
+// Upper bound of samples traced in one frame, so a burst of credit cannot turn
+// into a huge frame-time spike.
+const MAX_TRACES_PER_FRAME = 4;
 // Trace work is throttled so the frame time stays near 60 FPS. When frames run
 // long, each frame earns only the fraction of a sample the budget allows.
 const TARGET_FRAME_SECONDS = 1 / 60;
@@ -131,6 +137,7 @@ class VoxelPathTracer {
       uWaterY: { value: WATER_SURFACE_Y },
       uWaterAbsorb: { value: new THREE.Vector3() },
       uWaterAmbient: { value: new THREE.Vector3() },
+    uWaterBlend: { value: WATER_MIN_BLEND },
       uTime: { value: 0 },
       uWaveAmp: { value: 0.05 },
       uTorchPos: { value: TORCH_POSITIONS.map((p) => p.clone()) },
@@ -329,7 +336,19 @@ class VoxelPathTracer {
     this.traceCredit += samplesWanted * this.traceShare();
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
-    while (this.traceCredit >= 1 && (this.samples < this.maxSamples || settings.water)) {
+    const canTrace = this.samples < this.maxSamples || settings.water;
+    const remaining = this.samples < this.maxSamples ? this.maxSamples - this.samples : Infinity;
+    const planned = canTrace
+      ? Math.min(Math.floor(this.traceCredit), remaining, MAX_TRACES_PER_FRAME)
+      : 0;
+    // Several samples traced in one frame must not multiply the per-frame update
+    // rate: scale the blend so the frame still replaces the same fraction of the
+    // water colour while the samples of that frame average each other. Without
+    // this the effective blend grows with the sample count and the water gets
+    // noisier, not cleaner.
+    this.traceUniforms.uWaterBlend.value =
+      planned > 1 ? 1 - Math.pow(1 - WATER_MIN_BLEND, 1 / planned) : WATER_MIN_BLEND;
+    for (let i = 0; i < planned; i++) {
       this.traceSample(gl);
       this.traceCredit -= 1;
     }

@@ -234,6 +234,10 @@ uniform float uWaterOn;
 uniform float uWaterY;
 uniform vec3 uWaterAbsorb;
 uniform vec3 uWaterAmbient;
+// Blend used for water pixels. The CPU scales it down when several samples are
+// traced in one frame, so the frame still moves the water by the same amount
+// while the samples of that frame average each other (less grain, same motion).
+uniform float uWaterBlend;
 uniform vec3 uTorchPos[5];
 uniform vec3 uTorchColor;
 uniform vec3 uTorchEmission;
@@ -243,11 +247,6 @@ const float SAMPLE_CLAMP = 1.5;
 // Fraction of the darkest neighbouring history a new sample may not fall below.
 // Removes isolated black speckle while real shadow edges keep their contrast.
 const float DARK_SAMPLE_LIFT = 0.5;
-// Water waves animate every frame. A long average would melt the ripples into a
-// blurred still image, but too short a memory lets the per-sample reflection
-// show as coloured speckle. 1/12 keeps ripples moving while averaging the
-// reflection noise away.
-const float WATER_MIN_BLEND = 1.0 / 12.0;
 
 out vec4 fragColor;
 
@@ -640,7 +639,7 @@ void main() {
     previous = sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb);
   }
 
-  if (primaryWater) blend = max(blend, WATER_MIN_BLEND);
+  if (primaryWater) blend = max(blend, uWaterBlend);
   vec3 accumulated = mix(previous, sampleRadiance, blend);
   fragColor = vec4(clamp(accumulated, vec3(0.0), vec3(64.0)), depthCode);
 }
