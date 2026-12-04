@@ -821,16 +821,6 @@ void main() {
 // god rays toward the sun and a lens-flare ghost chain. Reads the tonemapped PT
 // result (0..1) so the bright sun/cloud edges drive the glow, matching the BSL
 // look without the raster EffectComposer.
-export const COPY_FRAGMENT = /* glsl */ `
-precision highp float;
-uniform sampler2D uTex;
-in vec2 vUv;
-out vec4 fragColor;
-void main() {
-  fragColor = vec4(texture(uTex, vUv).rgb, 1.0);
-}
-`;
-
 export const POST_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D uPT;
@@ -842,38 +832,17 @@ uniform float uBloom;
 uniform float uBloomIntensity;
 uniform float uGodrays;
 uniform float uFlare;
-// 1 when the source texture holds linear HDR colour (the raster preview while the
-// camera moves): the pass tonemaps and encodes it, like the DISPLAY pass does
-// for the path-traced image. The path-traced source is already encoded.
-uniform float uSourceHdr;
 // Mip level of the source used for the god-ray march. The shafts are a stretched
 // copy of the bright area around the sun, so a blurred mip keeps single hot
 // pixels from turning into blocky streaks.
 uniform float uRayLod;
-// Frame of the previous, settled view. While the camera moves the tracer keeps
-// showing that frame, and when the view settles again the fresh trace is
-// dissolved into it instead of popping in.
-uniform sampler2D uFrozen;
-uniform float uFrozenMix;
 in vec2 vUv;
 out vec4 fragColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-vec3 acesFilm(vec3 x) {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
-
-vec3 encodeSource(vec3 c) {
-  if (uSourceHdr > 0.5) {
-    c = acesFilm(max(c, vec3(0.0)) * 0.78);
-    c = pow(c, vec3(1.0 / 2.2));
-  }
-  return c;
-}
-
 vec3 sampleSource(vec2 uv) {
-  return encodeSource(texture(uPT, uv).rgb);
+  return texture(uPT, uv).rgb;
 }
 
 vec3 brightPass(vec2 uv) {
@@ -887,7 +856,7 @@ vec3 brightPass(vec2 uv) {
 // clouds; stretching those along the ray is what turns the shafts into blocky
 // pixel streaks.
 vec3 rayBright(vec2 uv) {
-  vec3 c = encodeSource(textureLod(uPT, uv, uRayLod).rgb);
+  vec3 c = textureLod(uPT, uv, uRayLod).rgb;
   float b = smoothstep(0.45, 0.92, luma(c));
   return c * b;
 }
@@ -958,7 +927,6 @@ void main() {
   col += rays * 1.6 * uGodrays;
   col += flare * uFlare;
 
-  col = mix(texture(uFrozen, vUv).rgb, col, uFrozenMix);
   col = clamp(col, vec3(0.0), vec3(1.0));
   fragColor = vec4(col, 1.0);
 }
