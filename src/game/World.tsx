@@ -264,10 +264,6 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   };
 
   useFrame((_, delta) => {
-    if (new URLSearchParams(window.location.search).has("spin")) {
-      camera.rotation.order = "YXZ";
-      camera.rotation.y += 0.02;
-    }
     if (!active.current && !document.pointerLockElement) return;
     const dt = Math.min(delta, 0.05);
     const activeKeys = keys.current;
