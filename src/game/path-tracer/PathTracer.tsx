@@ -30,10 +30,14 @@ const CAMERA_SETTLE_SECONDS = 0.12;
 // into the accumulation instead of restarting it. The picture then reacts
 // within a frame or two and stays a path-traced image, so moving and standing
 // look the same.
-const MOVING_BLEND = 0.5;
+const MOVING_BLEND = 0.4;
 // Sample count reported to the denoiser while moving: a low value makes it
 // smooth the noisy moving image heavily.
 const MOVING_DISPLAY_SAMPLES = 8;
+// Luminance clamp for a single sample. Lower while the camera moves, so a
+// firefly of the one fresh sample per frame does not stay on screen as a speck.
+const SAMPLE_CLAMP = 1.5;
+const MOVING_SAMPLE_CLAMP = 0.9;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
@@ -125,6 +129,7 @@ class VoxelPathTracer {
       uAspect: { value: 1 },
       uRenderSize: { value: new THREE.Vector2(1, 1) },
       uSampleIndex: { value: 0 },
+      uSampleClamp: { value: SAMPLE_CLAMP },
       uBlend: { value: 1 },
       uPrevCamPos: { value: new THREE.Vector3() },
       uPrevCamForward: { value: new THREE.Vector3() },
@@ -180,6 +185,7 @@ class VoxelPathTracer {
     uExposure: { value: 1 },
     uSamples: { value: 0 },
     uDenoise: { value: 1 },
+    uMoving: { value: 0 },
   };
 
   private readonly display = new THREE.ShaderMaterial({
@@ -528,6 +534,7 @@ class VoxelPathTracer {
     // two and the noise of the single samples is averaged away. The history is
     // reprojected into the new view, so the smoothing survives the rotation
     // without smearing stale pixels.
+    this.traceUniforms.uSampleClamp.value = this.moving ? MOVING_SAMPLE_CLAMP : SAMPLE_CLAMP;
     this.traceUniforms.uBlend.value = this.moving ? MOVING_BLEND : 1 / (this.samples + 1);
     // Only the first sample of a frame may reproject: the later ones read a
     // history that was already written for the current camera.
@@ -574,6 +581,7 @@ class VoxelPathTracer {
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(accumulated.width, accumulated.height);
     this.displayUniforms.uSamples.value = this.moving ? MOVING_DISPLAY_SAMPLES : this.samples;
+    this.displayUniforms.uMoving.value = this.moving ? 1 : 0;
     this.displayUniforms.uExposure.value = s.exposure;
     this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
 

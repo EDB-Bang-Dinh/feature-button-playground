@@ -243,7 +243,10 @@ uniform vec3 uTorchColor;
 uniform vec3 uTorchEmission;
 
 const int MAX_STEPS = 8;
-const float SAMPLE_CLAMP = 1.5;
+// Luminance clamp for a single sample. Lower while the camera moves: one fresh
+// sample per frame is very noisy, and a bright firefly stays visible in a moving
+// picture for as long as it is on screen.
+uniform float uSampleClamp;
 // Fraction of the darkest neighbouring history a new sample may not fall below.
 // Removes isolated black speckle while real shadow edges keep their contrast.
 const float DARK_SAMPLE_LIFT = 0.5;
@@ -457,8 +460,9 @@ vec3 clampRadiance(vec3 r) {
   if (r.z != r.z) r.z = 0.0;
   r = max(r, vec3(0.0));
   float luma = dot(r, vec3(0.2126, 0.7152, 0.0722));
-  if (luma > SAMPLE_CLAMP) r *= SAMPLE_CLAMP / luma;
-  return min(r, vec3(SAMPLE_CLAMP * 3.0));
+  float limit = max(uSampleClamp, 0.05);
+  if (luma > limit) r *= limit / luma;
+  return min(r, vec3(limit * 3.0));
 }
 
 // Light sanitiser for values read back from the accumulation buffer: kill NaN/
@@ -704,6 +708,9 @@ uniform vec2 uAccumSize;
 uniform float uExposure;
 uniform float uSamples;
 uniform float uDenoise;
+// 1 while the camera is moving: the picture is built from a single fresh sample
+// per frame, so the spatial filter has to work harder to hide the grain.
+uniform float uMoving;
 in vec2 vUv;
 out vec4 fragColor;
 
@@ -799,7 +806,10 @@ void main() {
     // smoothing: the reflection ripples average into each other and the coloured
     // speckle disappears. Land/sky keep the light cleanup (never 0 -> not blocky).
     float centerWater = gbufWater(p);
-    int radius = centerWater > 0.5 ? 3 : (uSamples < 24.0 ? 2 : 1);
+    // While moving only one fresh sample per frame reaches the buffer, so the
+    // wide 7x7 filter is used for everything: the grain of a single sample is
+    // much stronger than the loss of detail in a moving picture.
+    int radius = centerWater > 0.5 ? 3 : (uMoving > 0.5 ? 3 : (uSamples < 24.0 ? 2 : 1));
     // Loose filters while noisy (average freely across neighbours), tightening as
     // the image converges so edges stay crisp once there is little noise to hide.
     float normalSigma = mix(0.7, 0.14, f);
