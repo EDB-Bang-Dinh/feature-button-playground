@@ -812,7 +812,7 @@ void main() {
 
   if (c.r != c.r || c.g != c.g || c.b != c.b || !(abs(c.r) < 1e8) || !(abs(c.g) < 1e8) || !(abs(c.b) < 1e8)) c = vec3(0.0);
   c = min(max(c, vec3(0.0)), vec3(16.0));
-  c = acesFilm(c * uExposure);
+  c = acesFilm(c * uExposure * 0.78);
   fragColor = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
 }
 `;
@@ -821,6 +821,16 @@ void main() {
 // god rays toward the sun and a lens-flare ghost chain. Reads the tonemapped PT
 // result (0..1) so the bright sun/cloud edges drive the glow, matching the BSL
 // look without the raster EffectComposer.
+export const COPY_FRAGMENT = /* glsl */ `
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  fragColor = vec4(texture(uTex, vUv).rgb, 1.0);
+}
+`;
+
 export const POST_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D uPT;
@@ -840,6 +850,11 @@ uniform float uSourceHdr;
 // copy of the bright area around the sun, so a blurred mip keeps single hot
 // pixels from turning into blocky streaks.
 uniform float uRayLod;
+// Frame of the previous, settled view. While the camera moves the tracer keeps
+// showing that frame, and when the view settles again the fresh trace is
+// dissolved into it instead of popping in.
+uniform sampler2D uFrozen;
+uniform float uFrozenMix;
 in vec2 vUv;
 out vec4 fragColor;
 
@@ -851,7 +866,7 @@ vec3 acesFilm(vec3 x) {
 
 vec3 encodeSource(vec3 c) {
   if (uSourceHdr > 0.5) {
-    c = acesFilm(max(c, vec3(0.0)));
+    c = acesFilm(max(c, vec3(0.0)) * 0.78);
     c = pow(c, vec3(1.0 / 2.2));
   }
   return c;
@@ -943,6 +958,7 @@ void main() {
   col += rays * 1.6 * uGodrays;
   col += flare * uFlare;
 
+  col = mix(texture(uFrozen, vUv).rgb, col, uFrozenMix);
   col = clamp(col, vec3(0.0), vec3(1.0));
   fragColor = vec4(col, 1.0);
 }

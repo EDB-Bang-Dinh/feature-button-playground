@@ -4,7 +4,7 @@ import * as THREE from "three";
 import { useGame, usePTStats, type Settings } from "../settings";
 import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
 import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
-import { DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, TRACE_FRAGMENT, POST_FRAGMENT } from "./shaders";
+import { COPY_FRAGMENT, DISPLAY_FRAGMENT, FULLSCREEN_VERTEX, GBUF_FRAGMENT, POST_FRAGMENT, TRACE_FRAGMENT } from "./shaders";
 
 const SAMPLES_PER_FRAME = 1;
 // Once converged, only water scenes keep tracing; a single sample per frame keeps
@@ -26,6 +26,9 @@ const MIN_TRACE_SHARE = 0.2;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.12;
+// Number of fresh samples after the camera stops that the new view is dissolved
+// in over, instead of popping in as a noisy frame.
+const DISSOLVE_SAMPLES = 24;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
@@ -195,6 +198,8 @@ class VoxelPathTracer {
     uFlare: { value: 1 },
     uSourceHdr: { value: 0 },
     uRayLod: { value: 0 },
+    uFrozen: { value: null as THREE.Texture | null },
+    uFrozenMix: { value: 1 },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -206,16 +211,35 @@ class VoxelPathTracer {
     depthWrite: false,
   });
 
+  // Blits a finished frame to the canvas without touching the scene again.
+  private readonly copyUniforms = { uTex: { value: null as THREE.Texture | null } };
+
+  private readonly copy = new THREE.ShaderMaterial({
+    uniforms: this.copyUniforms,
+    vertexShader: FULLSCREEN_VERTEX,
+    fragmentShader: COPY_FRAGMENT,
+    glslVersion: THREE.GLSL3,
+    depthTest: false,
+    depthWrite: false,
+  });
+
   private readonly quad = new THREE.BufferGeometry();
   private readonly traceScene: THREE.Scene;
   private readonly gbufScene: THREE.Scene;
   private readonly displayScene: THREE.Scene;
   private readonly postScene: THREE.Scene;
+  private readonly copyScene: THREE.Scene;
   private readonly quadCamera = new THREE.Camera();
   private targets: THREE.WebGLRenderTarget[] = [];
   private gbuffer: THREE.WebGLRenderTarget | null = null;
   private sceneTarget: THREE.WebGLRenderTarget | null = null;
   private rasterTarget: THREE.WebGLRenderTarget | null = null;
+  // Finished frame of the last settled view and a copy of it that stays on
+  // screen while the camera moves.
+  private frameTarget: THREE.WebGLRenderTarget | null = null;
+  private frozenTarget: THREE.WebGLRenderTarget | null = null;
+  private hasFrame = false;
+  private frozenValid = false;
   private readonly sunWorld = new THREE.Vector3();
   private readonly sunView = new THREE.Vector3();
   private current = 0;
@@ -225,6 +249,7 @@ class VoxelPathTracer {
   private lastReported = -1;
   private stateKey = "";
   private interacting = false;
+  private moving = false;
   // Previous-frame camera basis for temporal reprojection of the accumulation.
   private readonly prevCamPos = new THREE.Vector3();
   private readonly prevCamForward = new THREE.Vector3();
@@ -255,6 +280,7 @@ class VoxelPathTracer {
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
     this.displayScene = createQuadScene(this.quad, this.display);
     this.postScene = createQuadScene(this.quad, this.post);
+    this.copyScene = createQuadScene(this.quad, this.copy);
   }
 
   render(
@@ -287,6 +313,12 @@ class VoxelPathTracer {
       this.cameraAnchorPosition.copy(this.cameraPosition);
       this.cameraAnchorQuaternion.copy(this.cameraQuaternion);
       this.softReset();
+      // Remember the settled frame so it can stay on screen while moving and
+      // be dissolved into the new view afterwards.
+      if (this.hasFrame && !this.moving) {
+        this.captureFrozen(gl);
+        this.moving = true;
+      }
     } else {
       this.settledSeconds += delta;
     }
@@ -305,11 +337,17 @@ class VoxelPathTracer {
       const state = useGame.getState();
       if (state.pathTracingStatus !== "settling") state.setPathTracingStatus("settling");
 
-      // Reprojecting old path-traced pixels during camera motion caused trails,
-      // noise and large smeared patches. Keep the current raster view on screen
-      // until the camera settles, then trace a fresh image from that view. The
-      // raster view goes through the same post pass, so god rays, bloom and the
-      // water reflections stay visible while moving.
+      // While the camera moves the path-traced frame of the settled view stays
+      // on screen. It has exactly the look of the standing-still image, and it
+      // costs nothing: the scene is not rendered again while moving, so there
+      // is no stutter. The fresh view is dissolved in once the camera settles.
+      if (this.hasFrame) {
+        this.presentFrozen(gl);
+        return "settling";
+      }
+
+      // Nothing traced yet (first frames): show the raster scene until the
+      // first path-traced frame is ready.
       this.presentRaster(gl, scene, camera, settings);
       return "settling";
     }
@@ -318,6 +356,7 @@ class VoxelPathTracer {
       this.interacting = false;
       this.clearSamples();
     }
+    this.moving = false;
     const state = useGame.getState();
     if (state.pathTracingStatus !== "active") state.setPathTracingStatus("active");
 
@@ -393,6 +432,7 @@ class VoxelPathTracer {
     this.gbuf.dispose();
     this.display.dispose();
     this.post.dispose();
+    this.copy.dispose();
     this.quad.dispose();
     this.targets.forEach((target) => target.dispose());
     this.targets = [];
@@ -402,6 +442,12 @@ class VoxelPathTracer {
     this.sceneTarget = null;
     this.rasterTarget?.dispose();
     this.rasterTarget = null;
+    this.frameTarget?.dispose();
+    this.frameTarget = null;
+    this.frozenTarget?.dispose();
+    this.frozenTarget = null;
+    this.hasFrame = false;
+    this.frozenValid = false;
   }
 
   private ensureTargets(width: number, depth: number) {
@@ -572,6 +618,47 @@ class VoxelPathTracer {
     });
   }
 
+  private ensureFrameTargets(width: number, height: number) {
+    const frame = this.frameTarget;
+    if (frame && frame.width === width && frame.height === height && this.frozenTarget) return;
+    frame?.dispose();
+    this.frozenTarget?.dispose();
+    const options = {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+    } as const;
+    this.frameTarget = new THREE.WebGLRenderTarget(width, height, options);
+    this.frozenTarget = new THREE.WebGLRenderTarget(width, height, options);
+    this.hasFrame = false;
+    this.frozenValid = false;
+  }
+
+  private blitToScreen(gl: THREE.WebGLRenderer, texture: THREE.Texture) {
+    this.copyUniforms.uTex.value = texture;
+    gl.setRenderTarget(null);
+    gl.render(this.copyScene, this.quadCamera);
+  }
+
+  // Keeps the finished frame of the settled view on screen. Nothing is traced
+  // and the scene is not rendered again, so moving costs a single blit.
+  private presentFrozen(gl: THREE.WebGLRenderer) {
+    if (!this.frameTarget) return;
+    this.blitToScreen(gl, this.frameTarget.texture);
+  }
+
+  // Copy of the last settled frame, used as the dissolve reference.
+  private captureFrozen(gl: THREE.WebGLRenderer) {
+    if (!this.frameTarget || !this.frozenTarget) return;
+    this.copyUniforms.uTex.value = this.frameTarget.texture;
+    gl.setRenderTarget(this.frozenTarget);
+    gl.render(this.copyScene, this.quadCamera);
+    this.frozenValid = true;
+  }
+
   private present(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, s: Settings) {
     const accumulated = this.targets[this.current]!;
     this.displayUniforms.uAccum.value = accumulated.texture;
@@ -584,6 +671,7 @@ class VoxelPathTracer {
     const cssWidth = gl.domElement.width;
     const cssHeight = gl.domElement.height;
     this.ensureSceneTarget(cssWidth, cssHeight);
+    this.ensureFrameTargets(cssWidth, cssHeight);
 
     // Render the tonemapped PT result into an offscreen buffer so the post pass
     // can read it for bloom / god rays / lens flare.
@@ -591,9 +679,20 @@ class VoxelPathTracer {
     gl.render(this.displayScene, this.quadCamera);
 
     this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight, 0, 2.0);
+    // Dissolve the fresh view into the frame that was on screen before the
+    // camera moved, so the change of view does not pop. The frozen copy is the
+    // reference: the post pass writes into frameTarget and must not read it.
+    this.postUniforms.uFrozen.value = this.frozenTarget!.texture;
+    this.postUniforms.uFrozenMix.value = this.frozenValid
+      ? THREE.MathUtils.clamp(this.samples / DISSOLVE_SAMPLES, 0, 1)
+      : 1;
 
-    gl.setRenderTarget(null);
+    gl.setRenderTarget(this.frameTarget);
     gl.render(this.postScene, this.quadCamera);
+    this.hasFrame = true;
+    if (this.frozenValid && this.samples >= DISSOLVE_SAMPLES) this.frozenValid = false;
+
+    this.blitToScreen(gl, this.frameTarget!.texture);
   }
 
   // Shared setup for the screen-space post pass: the sun position in screen
@@ -649,6 +748,8 @@ class VoxelPathTracer {
     gl.clear(true, true, false);
     gl.render(scene, camera);
     this.applyPostUniforms(camera, s, this.rasterTarget!.texture, cssWidth, cssHeight, 1, 0);
+    this.postUniforms.uFrozen.value = this.frozenTarget?.texture ?? this.rasterTarget!.texture;
+    this.postUniforms.uFrozenMix.value = 1;
     gl.setRenderTarget(null);
     gl.render(this.postScene, this.quadCamera);
   }
