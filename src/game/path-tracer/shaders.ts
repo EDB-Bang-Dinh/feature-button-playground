@@ -791,6 +791,11 @@ vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSi
   // as samples accumulate settle on the detail-preserving chroma version.
   vec3 chromaPreserved = max(vec3(centerL) + (avg - vec3(luma(avg))), vec3(0.0));
   float smoothAll = clamp(1.0 - uSamples / 32.0, 0.0, 1.0);
+  // While the camera moves only one small sample per frame reaches the buffer,
+  // so the picture still carries the grain of that sample. Keeping the centre
+  // pixel's luminance would let those speckles through, therefore the moving
+  // picture uses the fully averaged neighbourhood.
+  if (uMoving > 0.5) return avg;
   return mix(chromaPreserved, avg, smoothAll);
 }
 
