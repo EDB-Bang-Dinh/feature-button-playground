@@ -19,10 +19,17 @@ const SAMPLES_WHEN_CONVERGED = 1;
 // With water on and the camera still, the reflection needs more samples per frame
 // to lose its grain. traceShare still throttles this when frames run long.
 const SAMPLES_WHEN_WATER_CONVERGED = 3;
-// After the camera came to rest the sample counter is lowered to this value, so
-// the new view is refined quickly while the picture that was warped during the
-// movement stays on screen.
-const SETTLED_SAMPLES_AFTER_MOVE = 8;
+// After the camera came to rest the warped picture is refined with this many
+// fresh samples, so the view that was revealed during the move fills in. The
+// sample counter is not touched by them, the picture keeps the sharpness of the
+// converged one it was warped from.
+const SETTLED_REFINEMENT_STEPS = 24;
+// Fraction of the picture one refinement sample replaces.
+const SETTLED_REFINEMENT_BLEND = 1 / 8;
+// Sample count the denoiser works with while the camera moves. The picture itself
+// is the converged one, but the parts the movement revealed are a single fresh
+// sample, and those have to be smoothed out.
+const MOVING_DENOISE_SAMPLES = 16;
 // Fraction of the accumulated water colour that one frame may replace. The waves
 // keep moving, but not so fast that the reflection flickers.
 const WATER_MIN_BLEND = 1 / 12;
@@ -249,6 +256,9 @@ class VoxelPathTracer {
   private snapshotTanHalfFov = 1;
   private snapshotAspect = 1;
   private hasSnapshot = false;
+  // Fresh samples that still have to be blended into the picture that was warped
+  // during the last camera movement.
+  private refineSteps = 0;
   // Previous-frame camera basis for temporal reprojection of the accumulation.
   private readonly prevCamPos = new THREE.Vector3();
   private readonly prevCamForward = new THREE.Vector3();
@@ -345,11 +355,10 @@ class VoxelPathTracer {
         this.captureSnapshotCamera();
       } else {
         // The camera came to rest. The warped picture that is on screen belongs to
-        // the new view, so it becomes the starting point of the refinement
+        // the new view, so it stays on screen and is refined with fresh samples
         // instead of dropping back to a single noisy sample.
         this.frozenIndex = this.current;
-        this.samples = Math.min(this.samples, SETTLED_SAMPLES_AFTER_MOVE);
-        this.reportSamples(true);
+        this.refineSteps = SETTLED_REFINEMENT_STEPS;
         // Trace a fresh sample right away instead of waiting for the throttle
         // to earn one.
         this.traceCredit = 1;
@@ -389,12 +398,17 @@ class VoxelPathTracer {
       ? settings.water ? SAMPLES_WHEN_WATER_CONVERGED : SAMPLES_WHEN_CONVERGED
       : SAMPLES_PER_FRAME;
     this.traceCredit += samplesWanted * this.traceShare();
+    // The picture that was warped during the movement still misses what the move
+    // revealed, so it is refined with fresh samples first.
+    const refining = this.refineSteps > 0;
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
-    const canTrace = this.samples < this.maxSamples || settings.water;
-    const remaining = this.samples < this.maxSamples ? this.maxSamples - this.samples : Infinity;
+    const canTrace = refining || this.samples < this.maxSamples || settings.water;
+    const remaining = refining
+      ? Infinity
+      : this.samples < this.maxSamples ? this.maxSamples - this.samples : Infinity;
     const planned = canTrace
-      ? Math.min(Math.floor(this.traceCredit), remaining, MAX_TRACES_PER_FRAME)
+      ? Math.min(Math.max(Math.floor(this.traceCredit), refining ? 1 : 0), remaining, MAX_TRACES_PER_FRAME)
       : 0;
     // Several samples traced in one frame must not multiply the per-frame update
     // rate: scale the blend so the frame still replaces the same fraction of the
@@ -405,7 +419,11 @@ class VoxelPathTracer {
       ? 1 - Math.pow(1 - WATER_MIN_BLEND, 1 / planned)
       : WATER_MIN_BLEND;
     for (let i = 0; i < planned; i++) {
-      this.traceSample(gl, 1 / (this.samples + 1), waterBlend);
+      // A refinement sample replaces a fixed fraction of the warped picture and is
+      // not counted, so the picture keeps the sharpness of the converged one.
+      const blend = refining ? SETTLED_REFINEMENT_BLEND : 1 / (this.samples + 1);
+      this.traceSample(gl, blend, waterBlend, false, !refining);
+      if (refining) this.refineSteps -= 1;
       this.traceCredit -= 1;
     }
     this.traceCredit = Math.min(this.traceCredit, 1);
@@ -422,6 +440,7 @@ class VoxelPathTracer {
     this.settledSeconds = 0;
     // The frozen picture was traced with the old lighting, it cannot be reused.
     this.hasSnapshot = false;
+    this.refineSteps = 0;
     this.clearSamples(true);
   }
 
@@ -462,6 +481,7 @@ class VoxelPathTracer {
     // New buffers hold garbage; drop the reprojection history until next frame.
     this.hasPrevCam = false;
     this.hasSnapshot = false;
+    this.refineSteps = 0;
   }
 
   private writeUniforms(
@@ -644,7 +664,12 @@ class VoxelPathTracer {
     this.displayUniforms.uAccum.value = source.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(source.width, source.height);
-    this.displayUniforms.uSamples.value = this.samples;
+    // While the camera moves the picture is the converged one, but the parts the
+    // movement revealed are a single fresh sample. The denoiser works with a
+    // lower sample count then, so those get smoothed without touching the rest.
+    this.displayUniforms.uSamples.value = this.moving || this.refineSteps > 0
+      ? Math.min(this.samples, MOVING_DENOISE_SAMPLES)
+      : this.samples;
     this.displayUniforms.uExposure.value = s.exposure;
     this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
 
