@@ -330,12 +330,6 @@ class VoxelPathTracer {
       if (state.pathTracingStatus !== "active") state.setPathTracingStatus("active");
     }
 
-    if (moving) {
-      gl.setRenderTarget(null);
-      gl.render(scene, camera);
-      return "settling";
-    }
-
     // Constant render size while path tracing: the accumulation buffers must not
     // be reallocated mid-session, otherwise their converged content is dropped
     // and the next frames fall back to a single noisy sample.
@@ -348,6 +342,16 @@ class VoxelPathTracer {
 
     this.writeUniforms(camera, settings, width, depth, bounces);
     this.renderGuide(gl);
+
+    if (moving) {
+      // A moving frame is one fresh sample of the current view with no history
+      // blend, so older views cannot smear into it. Same bounces, resolution and
+      // denoiser as the still image; only the sample count differs.
+      this.traceSample(gl, 1, 1, false, false);
+      this.present(gl, camera, settings);
+      return "settling";
+    }
+
     const converged = this.samples >= this.maxSamples;
     const samplesWanted = converged
       ? settings.water ? SAMPLES_WHEN_WATER_CONVERGED : SAMPLES_WHEN_CONVERGED
