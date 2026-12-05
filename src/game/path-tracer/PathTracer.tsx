@@ -32,10 +32,6 @@ const MIN_TRACE_SHARE = 0.2;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.18;
-// After the camera came to rest the sample counter is lowered to this value, so
-// the new view is refined quickly while the picture that was warped during the
-// movement stays on screen.
-const SETTLED_SAMPLES_AFTER_MOVE = 8;
 const SAMPLE_CLAMP = 1.5;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
@@ -270,6 +266,7 @@ class VoxelPathTracer {
 
   render(
     gl: THREE.WebGLRenderer,
+    scene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
     settings: Settings,
     delta: number,
@@ -309,18 +306,16 @@ class VoxelPathTracer {
       this.reset();
     }
 
-    // While the camera moves the picture keeps the exact look of the settled
-    // image: the accumulation is warped into the new view instead of being
-    // replaced by a freshly traced, noisy frame.
+    // While the camera moves, the raster scene is shown. Warping the accumulated
+    // history into each new view smears older pixels across the frame (ghosting),
+    // so the history is only used for the view it was traced from.
     const moving = this.settledSeconds < CAMERA_SETTLE_SECONDS;
     if (moving !== this.moving) {
       this.moving = moving;
       if (!moving) {
-        // The camera came to rest. The warped picture is kept, but the sample
-        // counter is lowered so the new view is refined quickly instead of
-        // waiting for dozens of samples.
-        this.samples = Math.min(this.samples, SETTLED_SAMPLES_AFTER_MOVE);
-        this.reportSamples(true);
+        // The camera came to rest: the history belongs to the previous view, so
+        // progressive sampling restarts for this one.
+        this.clearSamples(true);
         // Trace a fresh sample right away instead of waiting for the throttle
         // to earn one.
         this.traceCredit = 1;
@@ -336,18 +331,8 @@ class VoxelPathTracer {
     }
 
     if (moving) {
-      // The settled parameters are used as they are: same resolution, same
-      // filter, same sample count. The only difference is that the sample is
-      // reprojected from the previous frame and mixed in with weight 0, so the
-      // converged picture is warped into the new view without adding grain.
-      const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, settings.ptResolutionScale);
-      this.ensureTargets(width, depth);
-      this.maxSamples = settings.ptMaxSamples;
-      this.bouncesEffective = settings.ptMaxBounces;
-      this.writeUniforms(camera, settings, width, depth, settings.ptMaxBounces);
-      this.renderGuide(gl);
-      this.traceSample(gl, 0, WATER_MIN_BLEND, true, false);
-      this.present(gl, camera, settings);
+      gl.setRenderTarget(null);
+      gl.render(scene, camera);
       return "settling";
     }
 
@@ -683,6 +668,7 @@ export function PathTracer() {
     try {
       tracer.render(
         gl,
+        scene,
         camera as THREE.PerspectiveCamera,
         useGame.getState(),
         Math.min(delta, 0.05),
