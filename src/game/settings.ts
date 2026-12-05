@@ -24,7 +24,7 @@ export const DEFAULTS: Settings = {
   bloom: true, bloomIntensity: 0.38, ao: true, aoIntensity: 0.65, dof: false, dofFocus: 0.02, godrays: true,
   chroma: false, chromaAmount: 0.0015, vignette: true, vignetteAmount: 0.35, grain: false, grainAmount: 0.15,
   tonemap: true, contrast: 0.08, saturation: 0.16, hue: 0, dpr: 1.5, pathTracing: true,
-  ptResolutionScale: 1, ptMaxSamples: 256, ptMaxBounces: 6, ptDenoiser: true, ptAdaptiveRes: true,
+  ptResolutionScale: 1, ptMaxSamples: 128, ptMaxBounces: 6, ptDenoiser: true, ptAdaptiveRes: true,
 };
 
 export const PRESETS: Record<string, Partial<Settings>> = {
@@ -44,6 +44,24 @@ export const PRESETS: Record<string, Partial<Settings>> = {
 
 export type PathTracingStatus = "disabled" | "building" | "settling" | "active" | "error";
 
+// ?preset=Performance | ?pt=0 | ?dpr=1 — cho phép mở bản nhẹ (tắt path tracing)
+// mà không phải chỉnh tay trong bảng settings.
+function querySettings(): Partial<Settings> {
+  if (typeof window === "undefined") return {};
+  const params = new URLSearchParams(window.location.search);
+  const out: Partial<Settings> = {};
+  const presetName = params.get("preset");
+  if (presetName && PRESETS[presetName]) Object.assign(out, PRESETS[presetName]);
+  const pt = params.get("pt");
+  if (pt === "0") out.pathTracing = false;
+  if (pt === "1") out.pathTracing = true;
+  const dpr = Number(params.get("dpr"));
+  if (params.has("dpr") && Number.isFinite(dpr) && dpr > 0) out.dpr = dpr;
+  return out;
+}
+
+const INITIAL = querySettings();
+
 type Store = Settings & {
   pathTracingStatus: PathTracingStatus;
   setPathTracingStatus: (status: PathTracingStatus) => void;
@@ -53,7 +71,8 @@ type Store = Settings & {
 
 export const useGame = create<Store>((set) => ({
   ...DEFAULTS,
-  pathTracingStatus: DEFAULTS.pathTracing ? "building" : "disabled",
+  ...INITIAL,
+  pathTracingStatus: (INITIAL.pathTracing ?? DEFAULTS.pathTracing) ? "building" : "disabled",
   setPathTracingStatus: (pathTracingStatus) => set({ pathTracingStatus }),
   set: (p) => set(p),
   preset: (n) => {

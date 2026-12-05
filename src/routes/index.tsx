@@ -70,7 +70,7 @@ function Game() {
         <span className="absolute h-px w-3 bg-white/90" />
       </div>
       <div className="pointer-events-none absolute bottom-4 left-4 rounded-md border border-white/20 bg-black/45 px-3 py-2 text-xs text-white/90 backdrop-blur-sm">
-        Nhấp để bắt đầu · WASD di chuyển · Space nhảy · chuột xoay góc nhìn
+        Nhấp vào cảnh để bắt đầu · WASD di chuyển · Shift chạy · ←→ xoay · Space nhảy · chuột xoay góc nhìn (kéo chuột nếu trình duyệt chặn pointer lock)
       </div>
       <Panel />
     </div>

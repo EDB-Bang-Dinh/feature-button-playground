@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
-import { MeshReflectorMaterial, PointerLockControls, Sky, Stars } from "@react-three/drei";
+import { MeshReflectorMaterial, Sky, Stars } from "@react-three/drei";
 import { EffectComposer, Bloom, N8AO, DepthOfField, GodRays, ChromaticAberration, Vignette, Noise, ToneMapping, HueSaturation, BrightnessContrast } from "@react-three/postprocessing";
 import { BlendFunction, ToneMappingMode } from "postprocessing";
 import * as THREE from "three";
@@ -157,16 +157,84 @@ void main(){ vec3 p = position + vec3(sin(uTime*0.6+aR*30.0), sin(uTime*1.3+aR*1
 const flyFrag = `uniform float uVis; varying float vB; void main(){ float a = smoothstep(0.5,0.0,length(gl_PointCoord-0.5)); gl_FragColor = vec4(vec3(1.6,1.4,0.4)*vB, a*vB*uVis); }`;
 
 const FirstPersonMovement = memo(function FirstPersonMovement() {
-  const { camera } = useThree();
+  const { camera, gl } = useThree();
   const keys = useRef(new Set<string>());
   const velocityY = useRef(0);
   const grounded = useRef(false);
+  const active = useRef(false);
+  const dragging = useRef(false);
+  const lastPointer = useRef({ x: 0, y: 0 });
   const forward = useMemo(() => new THREE.Vector3(), []);
   const right = useMemo(() => new THREE.Vector3(), []);
   const movement = useMemo(() => new THREE.Vector3(), []);
 
   useEffect(() => {
+    camera.rotation.order = "YXZ";
+  }, [camera]);
+
+  useEffect(() => {
+    const el = gl.domElement;
+    const applyLook = (dx: number, dy: number) => {
+      camera.rotation.order = "YXZ";
+      camera.rotation.y -= dx * 0.0022;
+      camera.rotation.x = THREE.MathUtils.clamp(camera.rotation.x - dy * 0.0022, -1.35, 1.35);
+    };
+    const onDown = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      active.current = true;
+      dragging.current = true;
+      lastPointer.current = { x: event.clientX, y: event.clientY };
+      const el2 = document.activeElement;
+      if (el2 instanceof HTMLElement) el2.blur();
+      try {
+        const request = el.requestPointerLock() as unknown as Promise<void> | undefined;
+        request?.catch(() => {});
+      } catch {
+        /* trình duyệt chặn pointer lock: dùng kéo chuột để xoay */
+      }
+    };
+    const onMove = (event: PointerEvent) => {
+      const locked = document.pointerLockElement === el;
+      const dx = event.movementX || event.clientX - lastPointer.current.x;
+      const dy = event.movementY || event.clientY - lastPointer.current.y;
+      lastPointer.current = { x: event.clientX, y: event.clientY };
+      if (!locked && !dragging.current) return;
+      applyLook(dx, dy);
+    };
+    const onUp = () => {
+      dragging.current = false;
+    };
+    const onWindowDown = (event: PointerEvent) => {
+      active.current = event.target === el;
+    };
+    const onLockChange = () => {
+      if (document.pointerLockElement === el) active.current = true;
+    };
+    const onBlur = () => {
+      dragging.current = false;
+      active.current = false;
+      keys.current.clear();
+    };
+    el.addEventListener("pointerdown", onDown);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerdown", onWindowDown);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("pointerlockchange", onLockChange);
+    return () => {
+      el.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerdown", onWindowDown);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("pointerlockchange", onLockChange);
+    };
+  }, [camera, gl]);
+
+  useEffect(() => {
     const down = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.code)) event.preventDefault();
       keys.current.add(event.code);
     };
@@ -196,15 +264,21 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   };
 
   useFrame((_, delta) => {
-    if (!document.pointerLockElement) return;
+    if (!active.current && !document.pointerLockElement) return;
     const dt = Math.min(delta, 0.05);
-    const active = keys.current;
-    const forwardAmount = Number(active.has("KeyW") || active.has("ArrowUp")) - Number(active.has("KeyS") || active.has("ArrowDown"));
-    const sideAmount = Number(active.has("KeyD") || active.has("ArrowRight")) - Number(active.has("KeyA") || active.has("ArrowLeft"));
+    const activeKeys = keys.current;
+    const turn = Number(activeKeys.has("ArrowLeft")) - Number(activeKeys.has("ArrowRight"));
+    if (turn !== 0) {
+      camera.rotation.order = "YXZ";
+      camera.rotation.y += turn * dt * 1.9;
+    }
+    const forwardAmount = Number(activeKeys.has("KeyW") || activeKeys.has("ArrowUp")) - Number(activeKeys.has("KeyS") || activeKeys.has("ArrowDown"));
+    const sideAmount = Number(activeKeys.has("KeyD")) - Number(activeKeys.has("KeyA"));
     camera.getWorldDirection(forward).setY(0).normalize();
     right.crossVectors(forward, camera.up).normalize();
     movement.copy(forward).multiplyScalar(forwardAmount).addScaledVector(right, sideAmount);
-    if (movement.lengthSq() > 0) movement.normalize().multiplyScalar(dt * 5.5);
+    const sprint = activeKeys.has("ShiftLeft") || activeKeys.has("ShiftRight") ? 1.9 : 1;
+    if (movement.lengthSq() > 0) movement.normalize().multiplyScalar(dt * 5.5 * sprint);
 
     const feet = camera.position.y - 1.62;
     const x = THREE.MathUtils.clamp(camera.position.x + movement.x, -34, 34);
@@ -215,7 +289,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
     if (canStep && !collidesWithTree(camera.position.x, z, feet)) camera.position.z = z;
 
     const floor = height(Math.round(camera.position.x), Math.round(camera.position.z)) + 0.5;
-    if (grounded.current && active.has("Space")) {
+    if (grounded.current && activeKeys.has("Space")) {
       velocityY.current = 8;
       grounded.current = false;
     }
@@ -231,7 +305,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
     }
   });
 
-  return <PointerLockControls />;
+  return null;
 });
 
 export function World() {
@@ -246,6 +320,12 @@ export function World() {
 
   const sunDir = useMemo(() => sunDirection(s.time), [s.time]);
   const sky = useMemo(() => skyColor(sunDir.y, s.weather), [sunDir.y, s.weather]);
+  // While path tracing is on, the scene is only rendered during camera motion
+  // (the tracer owns the frame otherwise). In that phase the scene has to look
+  // like the path-traced image: sky gradient, clouds, fog and a reflective,
+  // transparent water surface.
+  const rasterLook = !s.pathTracing || s.pathTracingStatus !== "active";
+  const preview = s.pathTracing;
   const dim = s.weather === "storm" ? 0.2 : s.weather === "clear" ? 1 : 0.45;
 
   const cloudU = useMemo(() => ({ uTime: { value: 0 }, uDensity: { value: 0.5 }, uBright: { value: 1 }, uSpeed: { value: 1 }, uSunCol: { value: new THREE.Color() }, uShade: { value: new THREE.Color() } }), []);
@@ -281,7 +361,11 @@ export function World() {
 
   useFrame((_, dRaw) => {
     const dt = Math.min(dRaw, 0.05); clock.current += dt; const t = clock.current; const g = useGame.getState();
-    if (g.water && !g.pathTracing) {
+    // While the tracer owns the frame the scene is not rendered at all, so the
+    // animated parts of it can stay frozen. During the raster preview (camera
+    // moving) the scene is drawn, so they have to keep moving.
+    const rasterPhase = !g.pathTracing || g.pathTracingStatus !== "active";
+    if (g.water && rasterPhase) {
       waterTextureTick.current += dt;
       if (waterTextureTick.current >= 1 / 24) {
         waterTextureTick.current %= 1 / 24;
@@ -303,8 +387,8 @@ export function World() {
         baseline = Float32Array.from(position.array as ArrayLike<number>);
         geometry.userData["baseline"] = baseline;
       }
-      if (!(g.pathTracing && geometry.userData["pathTraceWaves"])) {
-        const phase = g.pathTracing ? t * 0.8 : t * (1.1 + g.windStrength * 0.5);
+      if (rasterPhase) {
+        const phase = t * (1.1 + g.windStrength * 0.5);
         for (let i = 0; i < position.count; i++) {
           const x = baseline[i * 3]!;
           const z = -baseline[i * 3 + 1]!;
@@ -319,7 +403,6 @@ export function World() {
         }
         position.needsUpdate = true;
         geometry.computeVertexNormals();
-        if (g.pathTracing) geometry.userData["pathTraceWaves"] = true;
       }
     }
     const day = sunDir.y > 0; const lightDir = day ? sunDir : sunDir.clone().negate();
@@ -331,15 +414,15 @@ export function World() {
       sun.current.castShadow = g.shadows; sun.current.shadow.radius = g.shadowSoftness; sun.current.shadow.blurSamples = 8;
     }
     if (hemi.current) { hemi.current.intensity = g.ambient * (0.25 + 0.75 * THREE.MathUtils.smoothstep(sunDir.y, -0.2, 0.2)) * g.exposure + flash.current * 3; hemi.current.color.copy(sky); }
-    if (!g.pathTracing && g.weather === "storm" && g.lightning && Math.random() < dt * 0.35) flash.current = 1;
-    if (g.pathTracing) flash.current = 0;
+    if (rasterPhase && g.weather === "storm" && g.lightning && Math.random() < dt * 0.35) flash.current = 1;
+    if (!rasterPhase) flash.current = 0;
     else flash.current *= Math.exp(-7 * dt);
     if (flashL.current) flashL.current.intensity = flash.current * 400;
     const nightF = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
-    const torchFlicker = g.pathTracing ? 0 : g.torchFlicker;
+    const torchFlicker = rasterPhase ? g.torchFlicker : 0;
     torchLights.current.forEach((l, i) => { if (l) l.intensity = (6 + 10 * nightF) * (1 - torchFlicker * 0.5 + torchFlicker * 0.5 * Math.sin(t * 13 + i * 7) * Math.sin(t * 7.3 + i)) * g.exposure; });
     U.grass.uTime.value = U.leaf.uTime.value = t;
-    const wind = g.pathTracing ? 0 : g.windStrength * (g.weather === "storm" ? 2 : 1);
+    const wind = rasterPhase ? g.windStrength * (g.weather === "storm" ? 2 : 1) : 0;
     U.grass.uWind.value = g.grassAnim ? wind : 0; U.leaf.uWind.value = g.leafAnim ? wind * 0.4 : 0;
     cloudU.uTime.value = t; cloudU.uSpeed.value = g.cloudSpeed * (1 + wind * 0.5); cloudU.uDensity.value = Math.min(1, g.cloudDensity + (g.weather === "clear" ? 0 : 0.35));
     cloudU.uBright.value = g.cloudBrightness * (0.15 + 0.85 * THREE.MathUtils.smoothstep(sunDir.y, -0.15, 0.2)) * (g.weather === "storm" ? 0.45 : 1) + flash.current;
@@ -352,7 +435,7 @@ export function World() {
     scene.background = sky;
   });
 
-  const precip = !s.pathTracing && s.weather !== "clear" && partCount > 0;
+  const precip = rasterLook && s.weather !== "clear" && partCount > 0;
   const showGod = s.godrays && sunMesh && sunDir.y > 0.02;
   const cloudPlanes: { position: [number, number, number]; rotation: number }[] = [
     { position: [0, s.cloudHeight + 15, -105], rotation: 0 },
@@ -363,21 +446,17 @@ export function World() {
   return (
     <>
       <FirstPersonMovement />
-      {!s.pathTracing && sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.88} turbidity={s.weather === "clear" ? 2 : 12} distance={4000} />}
-      {!s.pathTracing && s.stars && <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />}
+      {rasterLook && sunDir.y > -0.05 && <Sky sunPosition={sunDir.clone().multiplyScalar(100)} rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)} mieCoefficient={s.mie} mieDirectionalG={0.88} turbidity={s.weather === "clear" ? 2 : 12} distance={4000} />}
+      {rasterLook && s.stars && <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />}
       <mesh ref={setSunMesh} position={sunDir.clone().multiplyScalar(220)}>
         <sphereGeometry args={[8, 16, 16]} />
-        {s.pathTracing
-          ? <meshStandardMaterial color={[3, 2.6, 1.8]} emissive="#fff1c2" emissiveIntensity={2.5} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />
-          : <meshBasicMaterial color={[3, 2.6, 1.8]} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />}
+        <meshBasicMaterial color={[3, 2.6, 1.8]} transparent opacity={sunDir.y > 0 ? 1 : 0} fog={false} />
       </mesh>
       <mesh position={sunDir.clone().multiplyScalar(-220)}>
         <sphereGeometry args={[5, 16, 16]} />
-        {s.pathTracing
-          ? <meshStandardMaterial color={[1.4, 1.5, 1.8]} emissive="#8ea9dc" emissiveIntensity={0.6} fog={false} />
-          : <meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />}
+        <meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />
       </mesh>
-      {!s.pathTracing && s.fog && <fogExp2 attach="fog" args={["#ffffff", s.fogDensity]} />}
+      {rasterLook && s.fog && <fogExp2 attach="fog" args={["#ffffff", s.fogDensity]} />}
       <hemisphereLight ref={hemi} groundColor="#3a3020" />
       <directionalLight ref={sun} castShadow shadow-bias={-0.0005} shadow-normalBias={0.05} shadow-camera-near={1} shadow-camera-far={200} />
       <pointLight ref={flashL} position={[10, 60, -10]} color="#cfd8ff" distance={0} decay={1} intensity={0} />
@@ -385,21 +464,11 @@ export function World() {
       {s.water && (
         <mesh ref={waterRef} position={[0, WATER + 0.08, 0]} rotation-x={-Math.PI / 2} receiveShadow>
           <planeGeometry args={[SIZE, SIZE, s.waterSegments, s.waterSegments]} />
-          {s.pathTracing ? (
-            <meshPhysicalMaterial
-              color={s.waterColor}
-              roughness={THREE.MathUtils.clamp(0.32 - s.reflection * 0.12 + (1 - s.waterOpacity) * 0.15, 0.035, 0.8)}
-              metalness={0.02}
-              clearcoat={THREE.MathUtils.clamp(0.35 + s.reflection * 0.35, 0, 1)}
-              clearcoatRoughness={THREE.MathUtils.clamp(0.08 + (1 - s.waterOpacity) * 0.25, 0.03, 0.5)}
-              normalMap={waterMaps.normal.texture}
-              normalScale={pathWaterNormalScale}
-            />
-          ) : (
+          {rasterLook ? (
             <MeshReflectorMaterial
               mirror={Math.min(s.reflection, 0.6)}
-              resolution={s.waterResolution}
-              blur={[48, 18]}
+              resolution={preview ? Math.min(s.waterResolution, 256) : s.waterResolution}
+              blur={preview ? [24, 10] : [48, 18]}
               mixBlur={0.3}
               mixStrength={Math.min(s.reflection * 0.8, 1.2)}
               depthScale={0.22}
@@ -415,26 +484,36 @@ export function World() {
               transparent
               opacity={s.waterOpacity}
             />
+          ) : (
+            <meshPhysicalMaterial
+              color={s.waterColor}
+              roughness={THREE.MathUtils.clamp(0.32 - s.reflection * 0.12 + (1 - s.waterOpacity) * 0.15, 0.035, 0.8)}
+              metalness={0.02}
+              clearcoat={THREE.MathUtils.clamp(0.35 + s.reflection * 0.35, 0, 1)}
+              clearcoatRoughness={THREE.MathUtils.clamp(0.08 + (1 - s.waterOpacity) * 0.25, 0.03, 0.5)}
+              normalMap={waterMaps.normal.texture}
+              normalScale={pathWaterNormalScale}
+            />
           )}
         </mesh>
       )}
-      {!s.pathTracing && s.clouds && cloudPlanes.map(({ position, rotation }, index) => (
+      {rasterLook && s.clouds && cloudPlanes.map(({ position, rotation }, index) => (
         <mesh key={index} position={position} rotation-y={rotation}>
           <planeGeometry args={[320, 80]} />
           <shaderMaterial vertexShader="varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }" fragmentShader={cloudFrag} uniforms={cloudU} transparent depthWrite={false} side={THREE.DoubleSide} />
         </mesh>
       ))}
       {precip && <points geometry={partGeo}><shaderMaterial vertexShader={partVert} fragmentShader={partFrag} uniforms={partU} transparent depthWrite={false} /></points>}
-      {!s.pathTracing && s.fireflies && <points geometry={flyGeo}><shaderMaterial vertexShader={flyVert} fragmentShader={flyFrag} uniforms={flyU} transparent depthWrite={false} blending={THREE.AdditiveBlending} /></points>}
+      {rasterLook && s.fireflies && <points geometry={flyGeo}><shaderMaterial vertexShader={flyVert} fragmentShader={flyFrag} uniforms={flyU} transparent depthWrite={false} blending={THREE.AdditiveBlending} /></points>}
       {s.torches && TORCHES.map(([x, z], i) => { const y = Math.max(height(x, z), WATER) + 1; return (
         <group key={i} position={[x, y, z]}>
           <mesh position={[0, 0.1, 0]} castShadow><boxGeometry args={[0.15, 0.8, 0.15]} /><meshStandardMaterial color="#6b4a2b" /></mesh>
-          <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.2, 0.2, 0.2]} />
-            {s.pathTracing
-              ? <meshStandardMaterial color={[4, 2, 0.6]} emissive="#ff9a38" emissiveIntensity={3} />
-              : <meshBasicMaterial color={[4, 2, 0.6]} />}
+          <mesh position={[0, 0.6, 0]}><boxGeometry args={[0.55, 0.55, 0.55]} />
+            {preview
+              ? <meshBasicMaterial color={[4, 1.4, 0.5]} />
+              : <meshStandardMaterial color={[4, 1.4, 0.5]} emissive="#ff5a2a" emissiveIntensity={6} />}
           </mesh>
-          <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ffa040" distance={14} decay={1.6} />
+          <pointLight ref={(l) => { torchLights.current[i] = l; }} position={[0, 0.9, 0]} color="#ff6a30" distance={16} decay={1.6} />
         </group>); })}
       {!s.pathTracing && (
         <EffectComposer autoClear={false} multisampling={s.dpr >= 1.5 ? 4 : 0} enableNormalPass={s.ao}>
