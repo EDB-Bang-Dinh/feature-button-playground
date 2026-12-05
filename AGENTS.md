@@ -32,4 +32,4 @@ use the editor.
 <!-- LOVABLE:END -->
 
 - Voxel game: rules/settings in src/game/settings.ts (zustand), scene in src/game/World.tsx with one useFrame stepper reading useGame.getState(); every panel control must change a real render value (no fake toggles).
-- Path tracing: show raster preview during camera movement and resume progressive samples only after the view settles, preventing noisy moving frames from dominating the scene.
+- Path tracing: while the camera moves, keep the converged picture and warp it into the new view (one trace per frame, only for the depth); never trace more than one sample per frame while moving, and never show a raster preview — the moving picture must look like the settled one.
