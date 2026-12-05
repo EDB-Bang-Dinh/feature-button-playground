@@ -9,7 +9,6 @@ import {
   FULLSCREEN_VERTEX,
   GBUF_FRAGMENT,
   POST_FRAGMENT,
-  REPROJECT_FRAGMENT,
   TRACE_FRAGMENT,
 } from "./shaders";
 
@@ -33,6 +32,10 @@ const MIN_TRACE_SHARE = 0.2;
 const CAMERA_POSITION_EPSILON = 0.005;
 const CAMERA_ROTATION_EPSILON = 0.0008;
 const CAMERA_SETTLE_SECONDS = 0.18;
+// After the camera came to rest the sample counter is lowered to this value, so
+// the new view is refined quickly while the picture that was warped during the
+// movement stays on screen.
+const SETTLED_SAMPLES_AFTER_MOVE = 8;
 const SAMPLE_CLAMP = 1.5;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
@@ -174,33 +177,6 @@ class VoxelPathTracer {
     depthWrite: false,
   });
 
-  private readonly resolveUniforms = {
-    uHistory: { value: null as THREE.Texture | null },
-    uGBuffer: { value: null as THREE.Texture | null },
-    uAccumSize: { value: new THREE.Vector2(1, 1) },
-    uCamPos: { value: new THREE.Vector3() },
-    uCamForward: { value: new THREE.Vector3() },
-    uCamRight: { value: new THREE.Vector3() },
-    uCamUp: { value: new THREE.Vector3() },
-    uTanHalfFov: { value: 1 },
-    uAspect: { value: 1 },
-    uHistCamPos: { value: new THREE.Vector3() },
-    uHistCamForward: { value: new THREE.Vector3() },
-    uHistCamRight: { value: new THREE.Vector3() },
-    uHistCamUp: { value: new THREE.Vector3() },
-    uHistTanHalfFov: { value: 1 },
-    uHistAspect: { value: 1 },
-  };
-
-  private readonly resolve = new THREE.ShaderMaterial({
-    uniforms: this.resolveUniforms,
-    vertexShader: FULLSCREEN_VERTEX,
-    fragmentShader: REPROJECT_FRAGMENT,
-    glslVersion: THREE.GLSL3,
-    depthTest: false,
-    depthWrite: false,
-  });
-
   private readonly displayUniforms = {
     uAccum: { value: null as THREE.Texture | null },
     uGBuffer: { value: null as THREE.Texture | null },
@@ -244,23 +220,12 @@ class VoxelPathTracer {
   private readonly quad = new THREE.BufferGeometry();
   private readonly traceScene: THREE.Scene;
   private readonly gbufScene: THREE.Scene;
-  private readonly resolveScene: THREE.Scene;
   private readonly displayScene: THREE.Scene;
   private readonly postScene: THREE.Scene;
   private readonly quadCamera = new THREE.Camera();
   private targets: THREE.WebGLRenderTarget[] = [];
   private gbuffer: THREE.WebGLRenderTarget | null = null;
   private sceneTarget: THREE.WebGLRenderTarget | null = null;
-  private resolveTarget: THREE.WebGLRenderTarget | null = null;
-  // Camera the accumulation was made with. While the camera moves the picture
-  // is reprojected from this view instead of tracing new samples.
-  private readonly historyCamPos = new THREE.Vector3();
-  private readonly historyCamForward = new THREE.Vector3();
-  private readonly historyCamRight = new THREE.Vector3();
-  private readonly historyCamUp = new THREE.Vector3();
-  private historyTanHalfFov = 1;
-  private historyAspect = 1;
-  private hasHistoryCam = false;
   private readonly sunWorld = new THREE.Vector3();
   private readonly sunView = new THREE.Vector3();
   private current = 0;
@@ -299,7 +264,6 @@ class VoxelPathTracer {
     this.quad.setAttribute("position", new THREE.BufferAttribute(QUAD_VERTICES, 3));
     this.traceScene = createQuadScene(this.quad, this.trace);
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
-    this.resolveScene = createQuadScene(this.quad, this.resolve);
     this.displayScene = createQuadScene(this.quad, this.display);
     this.postScene = createQuadScene(this.quad, this.post);
   }
@@ -345,15 +309,17 @@ class VoxelPathTracer {
       this.reset();
     }
 
-    // While the camera moves no sample is traced at all. The converged picture
-    // is reprojected into the new view instead, so the moving image has exactly
-    // the quality of the settled one and the frame costs almost nothing.
+    // While the camera moves the picture keeps the exact look of the settled
+    // image: the accumulation is warped into the new view instead of being
+    // replaced by a freshly traced, noisy frame.
     const moving = this.settledSeconds < CAMERA_SETTLE_SECONDS;
     if (moving !== this.moving) {
       this.moving = moving;
       if (!moving) {
-        // The camera came to rest: start a fresh accumulation for the new view.
-        this.samples = 0;
+        // The camera came to rest. The warped picture is kept, but the sample
+        // counter is lowered so the new view is refined quickly instead of
+        // waiting for dozens of samples.
+        this.samples = Math.min(this.samples, SETTLED_SAMPLES_AFTER_MOVE);
         this.reportSamples(true);
         // Trace a fresh sample right away instead of waiting for the throttle
         // to earn one.
@@ -370,22 +336,18 @@ class VoxelPathTracer {
     }
 
     if (moving) {
+      // The settled parameters are used as they are: same resolution, same
+      // filter, same sample count. The only difference is that the sample is
+      // reprojected from the previous frame and mixed in with weight 0, so the
+      // converged picture is warped into the new view without adding grain.
       const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, settings.ptResolutionScale);
       this.ensureTargets(width, depth);
       this.maxSamples = settings.ptMaxSamples;
       this.bouncesEffective = settings.ptMaxBounces;
       this.writeUniforms(camera, settings, width, depth, settings.ptMaxBounces);
       this.renderGuide(gl);
-      if (this.hasHistoryCam) {
-        // No sample is traced: the converged picture is reprojected into the
-        // new view, so the moving image has the same quality as the settled one.
-        this.renderResolve(gl);
-        this.present(gl, camera, settings, true);
-      } else {
-        // Nothing has been traced yet, so there is no picture to reproject.
-        this.traceSample(gl, 1, WATER_MIN_BLEND);
-        this.present(gl, camera, settings, false);
-      }
+      this.traceSample(gl, 0, WATER_MIN_BLEND, true, false);
+      this.present(gl, camera, settings);
       return "settling";
     }
 
@@ -437,7 +399,6 @@ class VoxelPathTracer {
 
   private reset() {
     this.settledSeconds = 0;
-    this.hasHistoryCam = false;
     this.clearSamples(true);
   }
 
@@ -454,7 +415,6 @@ class VoxelPathTracer {
     this.volume.dispose();
     this.trace.dispose();
     this.gbuf.dispose();
-    this.resolve.dispose();
     this.display.dispose();
     this.post.dispose();
     this.quad.dispose();
@@ -464,8 +424,6 @@ class VoxelPathTracer {
     this.gbuffer = null;
     this.sceneTarget?.dispose();
     this.sceneTarget = null;
-    this.resolveTarget?.dispose();
-    this.resolveTarget = null;
   }
 
   private ensureTargets(width: number, depth: number) {
@@ -576,45 +534,12 @@ class VoxelPathTracer {
     gl.render(this.gbufScene, this.quadCamera);
   }
 
-  // Reprojects the converged accumulation into the current view. No sample is
-  // traced, so the picture keeps the sharpness and the cleanliness of the
-  // settled image while the camera moves.
-  private renderResolve(gl: THREE.WebGLRenderer) {
-    if (!this.gbuffer || !this.hasHistoryCam) return;
-    const accum = this.targets[this.current]!;
-    if (
-      !this.resolveTarget ||
-      this.resolveTarget.width !== accum.width ||
-      this.resolveTarget.height !== accum.height
-    ) {
-      this.resolveTarget?.dispose();
-      this.resolveTarget = createFloatTarget(accum.width, accum.height);
-    }
-    const u = this.resolveUniforms;
-    u.uHistory.value = accum.texture;
-    u.uGBuffer.value = this.gbuffer.texture;
-    u.uAccumSize.value.set(accum.width, accum.height);
-    u.uCamPos.value.copy(this.traceUniforms.uCamPos.value);
-    u.uCamForward.value.copy(this.traceUniforms.uCamForward.value);
-    u.uCamRight.value.copy(this.traceUniforms.uCamRight.value);
-    u.uCamUp.value.copy(this.traceUniforms.uCamUp.value);
-    u.uTanHalfFov.value = this.traceUniforms.uTanHalfFov.value;
-    u.uAspect.value = this.traceUniforms.uAspect.value;
-    u.uHistCamPos.value.copy(this.historyCamPos);
-    u.uHistCamForward.value.copy(this.historyCamForward);
-    u.uHistCamRight.value.copy(this.historyCamRight);
-    u.uHistCamUp.value.copy(this.historyCamUp);
-    u.uHistTanHalfFov.value = this.historyTanHalfFov;
-    u.uHistAspect.value = this.historyAspect;
-    gl.setRenderTarget(this.resolveTarget);
-    gl.render(this.resolveScene, this.quadCamera);
-  }
-
   private traceSample(
     gl: THREE.WebGLRenderer,
     blend: number,
     waterBlend: number,
     reproject = false,
+    count = true,
   ) {
     const read = this.targets[this.current]!;
     const write = this.targets[1 - this.current]!;
@@ -627,17 +552,12 @@ class VoxelPathTracer {
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
     this.current = 1 - this.current;
-    this.samples += 1;
-    this.reportSamples(false);
-    // The accumulation now belongs to this camera: remember it so the moving
-    // picture can be reprojected from it.
-    this.historyCamPos.copy(this.traceUniforms.uCamPos.value);
-    this.historyCamForward.copy(this.traceUniforms.uCamForward.value);
-    this.historyCamRight.copy(this.traceUniforms.uCamRight.value);
-    this.historyCamUp.copy(this.traceUniforms.uCamUp.value);
-    this.historyTanHalfFov = this.traceUniforms.uTanHalfFov.value;
-    this.historyAspect = this.traceUniforms.uAspect.value;
-    this.hasHistoryCam = true;
+    // A warped frame is not a new sample of the scene, so it does not count
+    // towards the convergence.
+    if (count) {
+      this.samples += 1;
+      this.reportSamples(false);
+    }
   }
 
   private reportSamples(force: boolean) {
@@ -665,16 +585,8 @@ class VoxelPathTracer {
     });
   }
 
-  private present(
-    gl: THREE.WebGLRenderer,
-    camera: THREE.PerspectiveCamera,
-    s: Settings,
-    moving = false,
-  ) {
-    // While moving the picture is the reprojected accumulation, which is
-    // already converged: it goes through the same display pipeline as the
-    // settled image, so both look identical.
-    const source = moving && this.resolveTarget ? this.resolveTarget : this.targets[this.current]!;
+  private present(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, s: Settings) {
+    const source = this.targets[this.current]!;
     this.displayUniforms.uAccum.value = source.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(source.width, source.height);
