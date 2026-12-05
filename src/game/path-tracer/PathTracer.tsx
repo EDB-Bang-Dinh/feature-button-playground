@@ -19,9 +19,10 @@ const SAMPLES_WHEN_CONVERGED = 1;
 // With water on and the camera still, the reflection needs more samples per frame
 // to lose its grain. traceShare still throttles this when frames run long.
 const SAMPLES_WHEN_WATER_CONVERGED = 3;
-// Samples traced in every frame while the camera moves. Each moving frame rebuilds
-// the accumulation for the current view, so no older view leaks into it.
-const MOVING_SAMPLES_PER_FRAME = 16;
+// After the camera came to rest the sample counter is lowered to this value, so
+// the new view is refined quickly while the picture that was warped during the
+// movement stays on screen.
+const SETTLED_SAMPLES_AFTER_MOVE = 8;
 // Fraction of the accumulated water colour that one frame may replace. The waves
 // keep moving, but not so fast that the reflection flickers.
 const WATER_MIN_BLEND = 1 / 12;
@@ -235,6 +236,19 @@ class VoxelPathTracer {
   private stateKey = "";
   private moving = false;
   private jitterIndex = 0;
+  // While the camera moves the converged picture is frozen in one of the two
+  // accumulation targets and reprojected into the new view, so the moving
+  // picture shows exactly the settled one instead of a noisy fresh trace.
+  private frozenIndex = 0;
+  // Camera basis the frozen picture was rendered from. The reprojection has to
+  // use it, not the camera of the last moving frame.
+  private readonly snapshotCamPos = new THREE.Vector3();
+  private readonly snapshotCamForward = new THREE.Vector3();
+  private readonly snapshotCamRight = new THREE.Vector3();
+  private readonly snapshotCamUp = new THREE.Vector3();
+  private snapshotTanHalfFov = 1;
+  private snapshotAspect = 1;
+  private hasSnapshot = false;
   // Previous-frame camera basis for temporal reprojection of the accumulation.
   private readonly prevCamPos = new THREE.Vector3();
   private readonly prevCamForward = new THREE.Vector3();
@@ -269,7 +283,6 @@ class VoxelPathTracer {
 
   render(
     gl: THREE.WebGLRenderer,
-    scene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
     settings: Settings,
     delta: number,
@@ -309,16 +322,34 @@ class VoxelPathTracer {
       this.reset();
     }
 
-    // While the camera moves, the raster scene is shown. Warping the accumulated
-    // history into each new view smears older pixels across the frame (ghosting),
-    // so the history is only used for the view it was traced from.
+    // Constant render size while path tracing: the accumulation buffers must not
+    // be reallocated mid-session, otherwise their converged content is dropped
+    // and the next frames fall back to a single noisy sample.
+    const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, settings.ptResolutionScale);
+    this.ensureTargets(width, depth);
+
+    this.maxSamples = settings.ptMaxSamples;
+    const bounces = settings.ptMaxBounces;
+    this.bouncesEffective = bounces;
+
+    // While the camera moves the converged picture is warped into the new view,
+    // so the picture on screen stays the settled one instead of a noisy fresh
+    // trace that lags behind the camera.
     const moving = this.settledSeconds < CAMERA_SETTLE_SECONDS;
     if (moving !== this.moving) {
       this.moving = moving;
-      if (!moving) {
-        // The camera came to rest: the history belongs to the previous view, so
-        // progressive sampling restarts for this one.
-        this.clearSamples(true);
+      if (moving) {
+        // Freeze the converged picture: it is the source of the reprojection for
+        // the whole movement, so it must not be overwritten.
+        this.frozenIndex = this.current;
+        this.captureSnapshotCamera();
+      } else {
+        // The camera came to rest. The warped picture that is on screen belongs to
+        // the new view, so it becomes the starting point of the refinement
+        // instead of dropping back to a single noisy sample.
+        this.frozenIndex = this.current;
+        this.samples = Math.min(this.samples, SETTLED_SAMPLES_AFTER_MOVE);
+        this.reportSamples(true);
         // Trace a fresh sample right away instead of waiting for the throttle
         // to earn one.
         this.traceCredit = 1;
@@ -333,24 +364,21 @@ class VoxelPathTracer {
       if (state.pathTracingStatus !== "active") state.setPathTracingStatus("active");
     }
 
-    // Constant render size while path tracing: the accumulation buffers must not
-    // be reallocated mid-session, otherwise their converged content is dropped
-    // and the next frames fall back to a single noisy sample.
-    const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, settings.ptResolutionScale);
-    this.ensureTargets(width, depth);
-
-    this.maxSamples = settings.ptMaxSamples;
-    const bounces = settings.ptMaxBounces;
-    this.bouncesEffective = bounces;
-
     this.writeUniforms(camera, settings, width, depth, bounces);
+    if (moving) this.applySnapshotCamera();
     this.renderGuide(gl);
 
     if (moving) {
-      this.clearSamples(true);
-      for (let i = 0; i < MOVING_SAMPLES_PER_FRAME; i++) {
-        const blend = 1 / (this.samples + 1);
-        this.traceSample(gl, blend, blend);
+      if (this.hasSnapshot) {
+        // The picture on screen is the frozen one, warped into the new view. The
+        // trace only supplies the depth that the reprojection needs, the colour
+        // stays the converged one. Same cost as the settled state, so moving
+        // stays smooth.
+        this.traceSample(gl, 0, 0, true, false, true);
+      } else {
+        // Nothing usable to warp (the lighting changed under the moving camera),
+        // so show a fresh sample until the view converges again.
+        this.traceSample(gl, 1, 0, false, false);
       }
       this.present(gl, camera, settings);
       return "settling";
@@ -392,6 +420,8 @@ class VoxelPathTracer {
 
   private reset() {
     this.settledSeconds = 0;
+    // The frozen picture was traced with the old lighting, it cannot be reused.
+    this.hasSnapshot = false;
     this.clearSamples(true);
   }
 
@@ -431,6 +461,7 @@ class VoxelPathTracer {
     this.bouncesEffective = -1;
     // New buffers hold garbage; drop the reprojection history until next frame.
     this.hasPrevCam = false;
+    this.hasSnapshot = false;
   }
 
   private writeUniforms(
@@ -533,9 +564,11 @@ class VoxelPathTracer {
     waterBlend: number,
     reproject = false,
     count = true,
+    frozen = false,
   ) {
-    const read = this.targets[this.current]!;
-    const write = this.targets[1 - this.current]!;
+    const readIndex = frozen ? this.frozenIndex : this.current;
+    const read = this.targets[readIndex]!;
+    const write = this.targets[1 - readIndex]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.jitterIndex++;
     this.traceUniforms.uSampleClamp.value = SAMPLE_CLAMP;
@@ -544,13 +577,41 @@ class VoxelPathTracer {
     this.traceUniforms.uReproject.value = reproject ? 1 : 0;
     gl.setRenderTarget(write);
     gl.render(this.traceScene, this.quadCamera);
-    this.current = 1 - this.current;
+    this.current = 1 - readIndex;
     // A warped frame is not a new sample of the scene, so it does not count
     // towards the convergence.
     if (count) {
       this.samples += 1;
       this.reportSamples(false);
     }
+  }
+
+  // The frozen picture was rendered by the previous frame, so its camera basis
+  // is the one the reprojection has to use. A picture that was traced with a
+  // different lighting is not usable, that is why the sample count is checked.
+  private captureSnapshotCamera() {
+    if (!this.hasPrevCam || this.samples === 0) {
+      this.hasSnapshot = false;
+      return;
+    }
+    this.snapshotCamPos.copy(this.prevCamPos);
+    this.snapshotCamForward.copy(this.prevCamForward);
+    this.snapshotCamRight.copy(this.prevCamRight);
+    this.snapshotCamUp.copy(this.prevCamUp);
+    this.snapshotTanHalfFov = this.prevTanHalfFov;
+    this.snapshotAspect = this.prevAspect;
+    this.hasSnapshot = true;
+  }
+
+  private applySnapshotCamera() {
+    if (!this.hasSnapshot) return;
+    const u = this.traceUniforms;
+    u.uPrevCamPos.value.copy(this.snapshotCamPos);
+    u.uPrevCamForward.value.copy(this.snapshotCamForward);
+    u.uPrevCamRight.value.copy(this.snapshotCamRight);
+    u.uPrevCamUp.value.copy(this.snapshotCamUp);
+    u.uPrevTanHalfFov.value = this.snapshotTanHalfFov;
+    u.uPrevAspect.value = this.snapshotAspect;
   }
 
   private reportSamples(force: boolean) {
@@ -676,7 +737,6 @@ export function PathTracer() {
     try {
       tracer.render(
         gl,
-        scene,
         camera as THREE.PerspectiveCamera,
         useGame.getState(),
         Math.min(delta, 0.05),

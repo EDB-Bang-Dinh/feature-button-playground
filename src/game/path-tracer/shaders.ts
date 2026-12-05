@@ -36,6 +36,8 @@ const float WATER_HALF_EXTENT = 36.0;
 const float SHADOW_EPSILON = 0.002;
 const float CLOUD_HEIGHT = 90.0;
 const float CLOUD_SCALE = 0.0045;
+// Distance range the primary hit distance is encoded into (accumulation alpha).
+const float DEPTH_RANGE = 400.0;
 const int TORCH_COUNT = 5;
 
 uint gSeed;
@@ -253,22 +255,34 @@ const float DARK_SAMPLE_LIFT = 0.5;
 
 out vec4 fragColor;
 
-// Manual bilinear fetch of the accumulation buffer (the targets are NearestFilter
-// float32, so we filter four taps by hand to avoid the OES_texture_float_linear
+// Depth-aware fetch of the accumulation buffer (the targets are NearestFilter
+// float32, so we filter by hand to avoid the OES_texture_float_linear
 // dependency). RGB is the colour, A stores encoded primary distance for the
-// temporal depth-rejection. Edges clamp to the border texel.
-vec4 fetchAccum(sampler2D tex, vec2 uv) {
+// temporal depth-rejection.
+//
+// The four texels around the wanted position can belong to different surfaces.
+// Blending them (a plain bilinear fetch) mixes a foreground colour into the
+// background and leaves a ghost behind, so instead take the texel whose stored
+// primary distance is closest to the distance the surface should have.
+vec4 fetchAccumClosest(sampler2D tex, vec2 uv, float expectDist, out float depthErr) {
   vec2 px = uv * uRenderSize - 0.5;
   ivec2 i = ivec2(floor(px));
-  vec2 f = fract(px);
   ivec2 mx = ivec2(uRenderSize) - 1;
-  ivec2 i0 = clamp(i, ivec2(0), mx);
-  ivec2 i1 = clamp(i + ivec2(1), ivec2(0), mx);
-  vec4 a = texelFetch(tex, ivec2(i0.x, i0.y), 0);
-  vec4 b = texelFetch(tex, ivec2(i1.x, i0.y), 0);
-  vec4 c = texelFetch(tex, ivec2(i0.x, i1.y), 0);
-  vec4 d = texelFetch(tex, ivec2(i1.x, i1.y), 0);
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  vec4 best = vec4(0.0);
+  float bestErr = 1.0e9;
+  for (int dy = 0; dy <= 1; dy++) {
+    for (int dx = 0; dx <= 1; dx++) {
+      ivec2 p = clamp(i + ivec2(dx, dy), ivec2(0), mx);
+      vec4 t = texelFetch(tex, p, 0);
+      float err = abs(t.a * DEPTH_RANGE - expectDist);
+      if (err < bestErr) {
+        bestErr = err;
+        best = t;
+      }
+    }
+  }
+  depthErr = bestErr;
+  return best;
 }
 
 // kind: 0 miss, 1 voxel, 2 water surface, 3 torch flame
@@ -493,10 +507,6 @@ vec3 neighbourMin(sampler2D tex, vec2 texel) {
   return lo;
 }
 
-vec3 liftToNeighbours(sampler2D tex, vec2 texel, vec3 history) {
-  return max(history, neighbourMin(tex, texel));
-}
-
 vec3 tracePath(vec3 origin, vec3 direction, out float primaryT, out bool primaryWater) {
   vec3 ro = origin;
   vec3 rd = direction;
@@ -595,17 +605,22 @@ void main() {
   float primaryT;
   bool primaryWater;
   vec3 sampleRadiance = clampRadiance(tracePath(uCamPos, dir, primaryT, primaryWater));
-  sampleRadiance = max(sampleRadiance, neighbourMin(uPrev, gl_FragCoord.xy) * DARK_SAMPLE_LIFT);
+  // The neighbouring history only says something about the current view while it
+  // is the same view. During a reprojection it belongs to another camera and
+  // would tint the fresh sample with a colour of the wrong surface.
+  if (uReproject < 0.5) {
+    sampleRadiance = max(sampleRadiance, neighbourMin(uPrev, gl_FragCoord.xy) * DARK_SAMPLE_LIFT);
+  }
 
   // Encode the primary distance into the accumulation alpha so next frame can
   // validate the reprojected history (reject on big depth change = disocclusion).
-  const float DEPTH_RANGE = 400.0;
   float depthCode = primaryT < 1.0e8 ? min(primaryT, DEPTH_RANGE) / DEPTH_RANGE : 1.0;
 
   // Temporal reprojection: reconstruct the primary hit's world position and
-  // project it through the PREVIOUS camera to find where that surface was on
-  // screen last frame. Sampling the history there (instead of the same pixel)
-  // keeps the smoothing when the camera moves without smearing stale pixels.
+  // project it through the camera the history belongs to, to find where that
+  // surface was on screen in that picture. Sampling the history there (instead
+  // of the same pixel) keeps the smoothing when the camera moves without
+  // smearing stale pixels.
   // Sky misses get a large distance so the view direction is preserved.
   vec3 previous;
   float blend = uBlend;
@@ -620,24 +635,26 @@ void main() {
       float ndcY = dot(rel, uPrevCamUp) / (z * uPrevTanHalfFov);
       vec2 uv = vec2(ndcX, ndcY) * 0.5 + 0.5;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
-        vec4 h = fetchAccum(uPrev, uv);
-        // Depth-reject: the reprojected surface must be at ~the same distance as
-        // now. A closer/farther previous sample means an object was revealed or
-        // occluded between frames; using it would ghost, so take the fresh sample.
-        float prevDist = h.a * DEPTH_RANGE;
-        float curDist = depthCode * DEPTH_RANGE;
-        if (abs(prevDist - curDist) <= max(2.0, curDist * 0.05)) {
-          previous = liftToNeighbours(uPrev, uv * uRenderSize, sanitizeHistory(h.rgb));
+        // Distance from the history camera to the surface, the same quantity the
+        // history stores in its alpha channel.
+        float expectDist = length(rel);
+        float depthErr;
+        vec4 h = fetchAccumClosest(uPrev, uv, expectDist, depthErr);
+        // Depth-reject: the surface that is visible now must be the one that was
+        // stored there. A different distance means another object covered it or
+        // was in front of it, so reusing that colour would ghost.
+        if (depthErr <= max(2.5, expectDist * 0.05)) {
+          previous = sanitizeHistory(h.rgb);
           valid = true;
         }
       }
     }
     if (!valid) {
-      // No trustworthy history here (disocclusion or silhouette). Replacing it with
-      // the raw sample froze single noisy samples on screen as dots, so keep the
-      // lifted same-pixel history and let the fresh sample weigh a bit more instead.
-      previous = liftToNeighbours(uPrev, gl_FragCoord.xy, sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb));
-      blend = max(uBlend, 0.25);
+      // Nothing trustworthy to reuse (the surface was revealed by the move).
+      // Showing the fresh sample alone is the only ghost-free option; keeping any
+      // stale pixel here leaves a trail of the old view behind.
+      previous = vec3(0.0);
+      blend = 1.0;
     }
   } else {
     previous = sanitizeHistory(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb);
