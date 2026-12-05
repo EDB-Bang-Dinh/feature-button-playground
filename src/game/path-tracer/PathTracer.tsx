@@ -272,7 +272,8 @@ class VoxelPathTracer {
   private readonly cameraAnchorPosition = new THREE.Vector3();
   private readonly cameraAnchorQuaternion = new THREE.Quaternion();
   private hasCameraAnchor = false;
-  private settledSeconds = 0;
+  // The camera has not moved yet, so the view counts as settled from the start.
+  private settledSeconds = CAMERA_SETTLE_SECONDS;
   private frameSecondsEma = TARGET_FRAME_SECONDS;
   private traceCredit = 0;
 
@@ -437,7 +438,6 @@ class VoxelPathTracer {
   }
 
   private reset() {
-    this.settledSeconds = 0;
     // The frozen picture was traced with the old lighting, it cannot be reused.
     this.hasSnapshot = false;
     this.refineSteps = 0;
