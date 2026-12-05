@@ -21,7 +21,7 @@ const SAMPLES_WHEN_CONVERGED = 1;
 const SAMPLES_WHEN_WATER_CONVERGED = 3;
 // Samples traced in every frame while the camera moves. Each moving frame rebuilds
 // the accumulation for the current view, so no older view leaks into it.
-const MOVING_SAMPLES_PER_FRAME = 128;
+const MOVING_SAMPLES_PER_FRAME = 16;
 // Fraction of the accumulated water colour that one frame may replace. The waves
 // keep moving, but not so fast that the reflection flickers.
 const WATER_MIN_BLEND = 1 / 12;
