@@ -19,17 +19,10 @@ const SAMPLES_WHEN_CONVERGED = 1;
 // With water on and the camera still, the reflection needs more samples per frame
 // to lose its grain. traceShare still throttles this when frames run long.
 const SAMPLES_WHEN_WATER_CONVERGED = 3;
-// After the camera came to rest the warped picture is refined with this many
-// fresh samples, so the view that was revealed during the move fills in. The
-// sample counter is not touched by them, the picture keeps the sharpness of the
-// converged one it was warped from.
-const SETTLED_REFINEMENT_STEPS = 24;
-// Fraction of the picture one refinement sample replaces.
-const SETTLED_REFINEMENT_BLEND = 1 / 8;
-// Sample count the denoiser works with while the camera moves. The picture itself
-// is the converged one, but the parts the movement revealed are a single fresh
-// sample, and those have to be smoothed out.
-const MOVING_DENOISE_SAMPLES = 16;
+// After the camera came to rest the sample counter is lowered to this value, so
+// the new view is refined quickly while the picture that was warped during the
+// movement stays on screen.
+const SETTLED_SAMPLES_AFTER_MOVE = 8;
 // Fraction of the accumulated water colour that one frame may replace. The waves
 // keep moving, but not so fast that the reflection flickers.
 const WATER_MIN_BLEND = 1 / 12;
@@ -64,7 +57,18 @@ function disablePathTracing() {
 }
 
 function lightingKey(s: Settings) {
-  return [s.time, s.sunIntensity, s.moonIntensity, s.ambient, s.weather, s.torches, s.water, s.waterColor, s.waterOpacity, s.ptMaxBounces].join("|");
+  return [
+    s.time,
+    s.sunIntensity,
+    s.moonIntensity,
+    s.ambient,
+    s.weather,
+    s.torches,
+    s.water,
+    s.waterColor,
+    s.waterOpacity,
+    s.ptMaxBounces,
+  ].join("|");
 }
 
 // Render the accumulation at a fraction of the canvas (user quality), capped to
@@ -124,44 +128,44 @@ class VoxelPathTracer {
   );
 
   private readonly traceUniforms = {
-      uPrev: { value: null as THREE.Texture | null },
-      uVolume: { value: this.volume },
-      uGridOrigin: { value: VOXEL_GRID_ORIGIN.clone() },
-      uCamPos: { value: new THREE.Vector3() },
-      uCamForward: { value: new THREE.Vector3() },
-      uCamRight: { value: new THREE.Vector3() },
-      uCamUp: { value: new THREE.Vector3() },
-      uTanHalfFov: { value: 1 },
-      uAspect: { value: 1 },
-      uRenderSize: { value: new THREE.Vector2(1, 1) },
-      uSampleIndex: { value: 0 },
-      uSampleClamp: { value: SAMPLE_CLAMP },
-      uBlend: { value: 1 },
-      uPrevCamPos: { value: new THREE.Vector3() },
-      uPrevCamForward: { value: new THREE.Vector3() },
-      uPrevCamRight: { value: new THREE.Vector3() },
-      uPrevCamUp: { value: new THREE.Vector3() },
-      uPrevTanHalfFov: { value: 1 },
-      uPrevAspect: { value: 1 },
-      uReproject: { value: 0 },
-      uMaxBounces: { value: 4 },
-      uLightDir: { value: new THREE.Vector3(0, 1, 0) },
-      uLightColor: { value: new THREE.Vector3() },
-      uSunRadius: { value: SUN_ANGULAR_RADIUS },
-      uSkyHorizon: { value: new THREE.Vector3() },
-      uSkyZenith: { value: new THREE.Vector3() },
-      uGroundColor: { value: new THREE.Vector3() },
-      uDayFactor: { value: 0.5 },
-      uWaterOn: { value: 1 },
-      uWaterY: { value: WATER_SURFACE_Y },
-      uWaterAbsorb: { value: new THREE.Vector3() },
-      uWaterAmbient: { value: new THREE.Vector3() },
+    uPrev: { value: null as THREE.Texture | null },
+    uVolume: { value: this.volume },
+    uGridOrigin: { value: VOXEL_GRID_ORIGIN.clone() },
+    uCamPos: { value: new THREE.Vector3() },
+    uCamForward: { value: new THREE.Vector3() },
+    uCamRight: { value: new THREE.Vector3() },
+    uCamUp: { value: new THREE.Vector3() },
+    uTanHalfFov: { value: 1 },
+    uAspect: { value: 1 },
+    uRenderSize: { value: new THREE.Vector2(1, 1) },
+    uSampleIndex: { value: 0 },
+    uSampleClamp: { value: SAMPLE_CLAMP },
+    uBlend: { value: 1 },
+    uPrevCamPos: { value: new THREE.Vector3() },
+    uPrevCamForward: { value: new THREE.Vector3() },
+    uPrevCamRight: { value: new THREE.Vector3() },
+    uPrevCamUp: { value: new THREE.Vector3() },
+    uPrevTanHalfFov: { value: 1 },
+    uPrevAspect: { value: 1 },
+    uReproject: { value: 0 },
+    uMaxBounces: { value: 4 },
+    uLightDir: { value: new THREE.Vector3(0, 1, 0) },
+    uLightColor: { value: new THREE.Vector3() },
+    uSunRadius: { value: SUN_ANGULAR_RADIUS },
+    uSkyHorizon: { value: new THREE.Vector3() },
+    uSkyZenith: { value: new THREE.Vector3() },
+    uGroundColor: { value: new THREE.Vector3() },
+    uDayFactor: { value: 0.5 },
+    uWaterOn: { value: 1 },
+    uWaterY: { value: WATER_SURFACE_Y },
+    uWaterAbsorb: { value: new THREE.Vector3() },
+    uWaterAmbient: { value: new THREE.Vector3() },
     uWaterBlend: { value: WATER_MIN_BLEND },
-      uTime: { value: 0 },
-      uWaveAmp: { value: 0.05 },
-      uTorchPos: { value: TORCH_POSITIONS.map((p) => p.clone()) },
-      uTorchColor: { value: new THREE.Vector3() },
-      uTorchEmission: { value: new THREE.Vector3() },
+    uTime: { value: 0 },
+    uWaveAmp: { value: 0.05 },
+    uTorchPos: { value: TORCH_POSITIONS.map((p) => p.clone()) },
+    uTorchColor: { value: new THREE.Vector3() },
+    uTorchEmission: { value: new THREE.Vector3() },
   };
 
   private readonly trace = new THREE.ShaderMaterial({
@@ -256,9 +260,6 @@ class VoxelPathTracer {
   private snapshotTanHalfFov = 1;
   private snapshotAspect = 1;
   private hasSnapshot = false;
-  // Fresh samples that still have to be blended into the picture that was warped
-  // during the last camera movement.
-  private refineSteps = 0;
   // Previous-frame camera basis for temporal reprojection of the accumulation.
   private readonly prevCamPos = new THREE.Vector3();
   private readonly prevCamForward = new THREE.Vector3();
@@ -314,7 +315,8 @@ class VoxelPathTracer {
     }
 
     const cameraMoved =
-      this.cameraPosition.distanceToSquared(this.cameraAnchorPosition) > CAMERA_POSITION_EPSILON ** 2 ||
+      this.cameraPosition.distanceToSquared(this.cameraAnchorPosition) >
+        CAMERA_POSITION_EPSILON ** 2 ||
       this.cameraQuaternion.angleTo(this.cameraAnchorQuaternion) > CAMERA_ROTATION_EPSILON;
 
     if (cameraMoved) {
@@ -336,7 +338,11 @@ class VoxelPathTracer {
     // Constant render size while path tracing: the accumulation buffers must not
     // be reallocated mid-session, otherwise their converged content is dropped
     // and the next frames fall back to a single noisy sample.
-    const { width, height: depth } = computeRenderSize(cssWidth, cssHeight, settings.ptResolutionScale);
+    const { width, height: depth } = computeRenderSize(
+      cssWidth,
+      cssHeight,
+      settings.ptResolutionScale,
+    );
     this.ensureTargets(width, depth);
 
     this.maxSamples = settings.ptMaxSamples;
@@ -356,10 +362,11 @@ class VoxelPathTracer {
         this.captureSnapshotCamera();
       } else {
         // The camera came to rest. The warped picture that is on screen belongs to
-        // the new view, so it stays on screen and is refined with fresh samples
+        // the new view, so it becomes the starting point of the refinement
         // instead of dropping back to a single noisy sample.
         this.frozenIndex = this.current;
-        this.refineSteps = SETTLED_REFINEMENT_STEPS;
+        this.samples = Math.min(this.samples, SETTLED_SAMPLES_AFTER_MOVE);
+        this.reportSamples(true);
         // Trace a fresh sample right away instead of waiting for the throttle
         // to earn one.
         this.traceCredit = 1;
@@ -396,35 +403,27 @@ class VoxelPathTracer {
 
     const converged = this.samples >= this.maxSamples;
     const samplesWanted = converged
-      ? settings.water ? SAMPLES_WHEN_WATER_CONVERGED : SAMPLES_WHEN_CONVERGED
+      ? settings.water
+        ? SAMPLES_WHEN_WATER_CONVERGED
+        : SAMPLES_WHEN_CONVERGED
       : SAMPLES_PER_FRAME;
     this.traceCredit += samplesWanted * this.traceShare();
-    // The picture that was warped during the movement still misses what the move
-    // revealed, so it is refined with fresh samples first.
-    const refining = this.refineSteps > 0;
     // Water keeps tracing after the image converges: its waves move every frame, so
     // a frozen accumulation would show a still, blurred reflection.
-    const canTrace = refining || this.samples < this.maxSamples || settings.water;
-    const remaining = refining
-      ? Infinity
-      : this.samples < this.maxSamples ? this.maxSamples - this.samples : Infinity;
+    const canTrace = this.samples < this.maxSamples || settings.water;
+    const remaining = this.samples < this.maxSamples ? this.maxSamples - this.samples : Infinity;
     const planned = canTrace
-      ? Math.min(Math.max(Math.floor(this.traceCredit), refining ? 1 : 0), remaining, MAX_TRACES_PER_FRAME)
+      ? Math.min(Math.floor(this.traceCredit), remaining, MAX_TRACES_PER_FRAME)
       : 0;
     // Several samples traced in one frame must not multiply the per-frame update
     // rate: scale the blend so the frame still replaces the same fraction of the
     // water colour while the samples of that frame average each other. Without
     // this the effective blend grows with the sample count and the water gets
     // noisier, not cleaner.
-    const waterBlend = planned > 1
-      ? 1 - Math.pow(1 - WATER_MIN_BLEND, 1 / planned)
-      : WATER_MIN_BLEND;
+    const waterBlend =
+      planned > 1 ? 1 - Math.pow(1 - WATER_MIN_BLEND, 1 / planned) : WATER_MIN_BLEND;
     for (let i = 0; i < planned; i++) {
-      // A refinement sample replaces a fixed fraction of the warped picture and is
-      // not counted, so the picture keeps the sharpness of the converged one.
-      const blend = refining ? SETTLED_REFINEMENT_BLEND : 1 / (this.samples + 1);
-      this.traceSample(gl, blend, waterBlend, false, !refining);
-      if (refining) this.refineSteps -= 1;
+      this.traceSample(gl, 1 / (this.samples + 1), waterBlend);
       this.traceCredit -= 1;
     }
     this.traceCredit = Math.min(this.traceCredit, 1);
@@ -440,7 +439,6 @@ class VoxelPathTracer {
   private reset() {
     // The frozen picture was traced with the old lighting, it cannot be reused.
     this.hasSnapshot = false;
-    this.refineSteps = 0;
     this.clearSamples(true);
   }
 
@@ -481,7 +479,6 @@ class VoxelPathTracer {
     // New buffers hold garbage; drop the reprojection history until next frame.
     this.hasPrevCam = false;
     this.hasSnapshot = false;
-    this.refineSteps = 0;
   }
 
   private writeUniforms(
@@ -537,7 +534,9 @@ class VoxelPathTracer {
     const glow = THREE.MathUtils.clamp(Math.abs(sunDir.y) * 4, 0, 1);
     const sunHeat = THREE.MathUtils.clamp(sunDir.y * 3, 0, 1);
     const lightColor = day
-      ? new THREE.Color(1, 0.6 + 0.4 * sunHeat, 0.4 + 0.55 * sunHeat).multiplyScalar(s.sunIntensity * glow * dim)
+      ? new THREE.Color(1, 0.6 + 0.4 * sunHeat, 0.4 + 0.55 * sunHeat).multiplyScalar(
+          s.sunIntensity * glow * dim,
+        )
       : new THREE.Color(0.6, 0.7, 1).multiplyScalar(s.moonIntensity * glow * dim);
     u.uLightDir.value.copy(lightDir);
     setVec3(u.uLightColor.value, lightColor);
@@ -547,7 +546,11 @@ class VoxelPathTracer {
     const zenith = new THREE.Color(0.18, 0.34, 0.7).multiplyScalar(brightness).lerp(sky, 0.35);
     setVec3(u.uSkyHorizon.value, sky, s.ambient);
     setVec3(u.uSkyZenith.value, zenith, s.ambient);
-    setVec3(u.uGroundColor.value, new THREE.Color(0.12, 0.1, 0.07), s.ambient * (0.3 + 0.7 * brightness));
+    setVec3(
+      u.uGroundColor.value,
+      new THREE.Color(0.12, 0.1, 0.07),
+      s.ambient * (0.3 + 0.7 * brightness),
+    );
     u.uDayFactor.value = THREE.MathUtils.clamp(sunDir.y * 2.0 + 0.2, 0.0, 1.0);
 
     const waterColor = new THREE.Color(s.waterColor);
@@ -664,12 +667,7 @@ class VoxelPathTracer {
     this.displayUniforms.uAccum.value = source.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(source.width, source.height);
-    // While the camera moves the picture is the converged one, but the parts the
-    // movement revealed are a single fresh sample. The denoiser works with a
-    // lower sample count then, so those get smoothed without touching the rest.
-    this.displayUniforms.uSamples.value = this.moving || this.refineSteps > 0
-      ? Math.min(this.samples, MOVING_DENOISE_SAMPLES)
-      : this.samples;
+    this.displayUniforms.uSamples.value = this.samples;
     this.displayUniforms.uExposure.value = s.exposure;
     this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
 
@@ -729,7 +727,8 @@ export function PathTracer() {
   useEffect(() => {
     const context = gl.getContext();
     const supportsFloatTargets =
-      context instanceof WebGL2RenderingContext && context.getExtension("EXT_color_buffer_float") !== null;
+      context instanceof WebGL2RenderingContext &&
+      context.getExtension("EXT_color_buffer_float") !== null;
     if (!supportsFloatTargets) {
       disablePathTracing();
       return;
@@ -739,7 +738,10 @@ export function PathTracer() {
     try {
       tracer = new VoxelPathTracer();
     } catch (error) {
-      console.error("Path tracer failed to initialize; falling back to rasterized rendering.", error);
+      console.error(
+        "Path tracer failed to initialize; falling back to rasterized rendering.",
+        error,
+      );
       disablePathTracing();
       return;
     }

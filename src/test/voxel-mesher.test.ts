@@ -25,7 +25,9 @@ describe("buildTerrainChunks", () => {
     const chunks = buildTerrainChunks(blocks);
 
     expect(chunks).toHaveLength(2);
-    expect(chunks.reduce((sum, chunk) => sum + chunk.geometry.getAttribute("position").count, 0)).toBe(10 * 6);
+    expect(
+      chunks.reduce((sum, chunk) => sum + chunk.geometry.getAttribute("position").count, 0),
+    ).toBe(10 * 6);
     chunks.forEach(({ geometry }) => geometry.dispose());
   });
 });

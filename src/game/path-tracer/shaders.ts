@@ -210,7 +210,9 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
 }
 `;
 
-export const TRACE_FRAGMENT = COMMON + /* glsl */ `
+export const TRACE_FRAGMENT =
+  COMMON +
+  /* glsl */ `
 uniform sampler2D uPrev;
 uniform int uSampleIndex;
 uniform float uBlend;
@@ -668,7 +670,9 @@ void main() {
 
 // Single primary ray per pixel: writes surface normal + normalized linear depth
 // as the edge guide for the denoiser (a lightweight G-buffer).
-export const GBUF_FRAGMENT = COMMON + /* glsl */ `
+export const GBUF_FRAGMENT =
+  COMMON +
+  /* glsl */ `
 uniform float uWaterOn;
 uniform float uWaterY;
 uniform vec3 uTorchPos[5];
