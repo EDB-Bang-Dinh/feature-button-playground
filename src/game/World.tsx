@@ -269,7 +269,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   };
 
   useFrame((_, delta) => {
-    if (spinRef.current !== null && ++spinRef.current > 600) {
+    if (spinRef.current !== null && ++spinRef.current > 100) {
       camera.rotation.order = "YXZ";
       camera.rotation.y += 0.004;
     }
