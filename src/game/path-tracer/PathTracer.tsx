@@ -19,6 +19,9 @@ const SAMPLES_WHEN_CONVERGED = 1;
 // With water on and the camera still, the reflection needs more samples per frame
 // to lose its grain. traceShare still throttles this when frames run long.
 const SAMPLES_WHEN_WATER_CONVERGED = 3;
+// Samples traced in every frame while the camera moves. Each moving frame rebuilds
+// the accumulation for the current view, so no older view leaks into it.
+const MOVING_SAMPLES_PER_FRAME = 128;
 // Fraction of the accumulated water colour that one frame may replace. The waves
 // keep moving, but not so fast that the reflection flickers.
 const WATER_MIN_BLEND = 1 / 12;
@@ -344,10 +347,11 @@ class VoxelPathTracer {
     this.renderGuide(gl);
 
     if (moving) {
-      // A moving frame is one fresh sample of the current view with no history
-      // blend, so older views cannot smear into it. Same bounces, resolution and
-      // denoiser as the still image; only the sample count differs.
-      this.traceSample(gl, 1, 1, false, false);
+      this.clearSamples(true);
+      for (let i = 0; i < MOVING_SAMPLES_PER_FRAME; i++) {
+        const blend = 1 / (this.samples + 1);
+        this.traceSample(gl, blend, blend);
+      }
       this.present(gl, camera, settings);
       return "settling";
     }
