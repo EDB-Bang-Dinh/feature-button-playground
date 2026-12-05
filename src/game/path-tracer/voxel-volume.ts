@@ -19,8 +19,11 @@ function toByte(value: number) {
 }
 
 function writeVoxel(data: Uint8Array, wx: number, wy: number, wz: number, color: THREE.Color) {
-  const x = wx + INDEX_OFFSET.x, y = wy + INDEX_OFFSET.y, z = wz + INDEX_OFFSET.z;
-  if (x < 0 || y < 0 || z < 0 || x >= VOXEL_GRID.x || y >= VOXEL_GRID.y || z >= VOXEL_GRID.z) return;
+  const x = wx + INDEX_OFFSET.x,
+    y = wy + INDEX_OFFSET.y,
+    z = wz + INDEX_OFFSET.z;
+  if (x < 0 || y < 0 || z < 0 || x >= VOXEL_GRID.x || y >= VOXEL_GRID.y || z >= VOXEL_GRID.z)
+    return;
   const i = ((z * VOXEL_GRID.y + y) * VOXEL_GRID.x + x) * 4;
   data[i] = toByte(color.r);
   data[i + 1] = toByte(color.g);

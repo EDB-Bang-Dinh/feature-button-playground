@@ -106,14 +106,17 @@ export function Panel() {
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                     <div
                       className="h-full bg-primary transition-[width] duration-100"
-                      style={{ width: `${Math.min(100, (samples / Math.max(1, s.ptMaxSamples)) * 100)}%` }}
+                      style={{
+                        width: `${Math.min(100, (samples / Math.max(1, s.ptMaxSamples)) * 100)}%`,
+                      }}
                     />
                   </div>
                 </div>
               )}
               {s.pathTracing && (
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-                  Khi máy quay dừng, path tracing sẽ tự hội tụ lại; các mục không tương thích sẽ bị khóa.
+                  Khi máy quay dừng, path tracing sẽ tự hội tụ lại; các mục không tương thích sẽ bị
+                  khóa.
                 </p>
               )}
             </div>
