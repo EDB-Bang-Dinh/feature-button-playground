@@ -711,11 +711,12 @@ vec3 brightPass(vec2 uv) {
   return c * b;
 }
 
-// Softer, wider bright source for the god rays. The mip is only one level down:
-// a deeper one turns the shafts into big square blocks, because every texel of
-// the source covers several screen pixels.
+// Softer, wider bright source for the god rays. It reads the buffer directly:
+// every mip level puts a square block of pixels into the shafts, because the
+// source is stretched along the ray. The march uses enough steps and a per
+// pixel offset to keep the shafts smooth without that blur.
 vec3 rayBright(vec2 uv) {
-  vec3 c = textureLod(uPT, uv, 1.0).rgb;
+  vec3 c = texture(uPT, uv).rgb;
   float b = smoothstep(0.45, 0.92, luma(c));
   return c * b;
 }
