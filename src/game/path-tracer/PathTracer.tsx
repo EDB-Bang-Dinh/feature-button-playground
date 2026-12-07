@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
-import { useGame, usePTStats, type Settings } from "../settings";
+import { useGame, usePTStats, type PTMode, type Settings } from "../settings";
 import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
 import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
 import {
@@ -9,6 +9,7 @@ import {
   FULLSCREEN_VERTEX,
   GBUF_FRAGMENT,
   POST_FRAGMENT,
+  RAY_FRAGMENT,
   TRACE_FRAGMENT,
 } from "./shaders";
 
@@ -184,6 +185,18 @@ class VoxelPathTracer {
     depthWrite: false,
   });
 
+  // The ray-traced pass: deterministic, so a single frame is already the final
+  // picture (no grain, no accumulation). It shares the uniforms of the trace
+  // pass, the camera and the lighting are written the same way.
+  private readonly ray = new THREE.ShaderMaterial({
+    uniforms: this.traceUniforms,
+    vertexShader: FULLSCREEN_VERTEX,
+    fragmentShader: RAY_FRAGMENT,
+    glslVersion: THREE.GLSL3,
+    depthTest: false,
+    depthWrite: false,
+  });
+
   // The guide-buffer pass reuses traceUniforms (camera, volume, grid, water), so
   // a single writeUniforms call keeps both passes consistent.
   private readonly gbuf = new THREE.ShaderMaterial({
@@ -237,6 +250,7 @@ class VoxelPathTracer {
 
   private readonly quad = new THREE.BufferGeometry();
   private readonly traceScene: THREE.Scene;
+  private readonly rayScene: THREE.Scene;
   private readonly gbufScene: THREE.Scene;
   private readonly displayScene: THREE.Scene;
   private readonly postScene: THREE.Scene;
@@ -253,6 +267,10 @@ class VoxelPathTracer {
   private lastReported = -1;
   private stateKey = "";
   private moving = false;
+  // Which renderer is active: the stochastic path tracer (its picture needs
+  // many frames to converge) or the deterministic ray tracer (every frame is
+  // already the final picture).
+  private mode: PTMode = "path";
   private jitterIndex = 0;
   // While the camera moves the converged picture is frozen in one of the two
   // accumulation targets and reprojected into the new view, so the moving
@@ -298,6 +316,7 @@ class VoxelPathTracer {
     this.volume.needsUpdate = true;
     this.quad.setAttribute("position", new THREE.BufferAttribute(QUAD_VERTICES, 3));
     this.traceScene = createQuadScene(this.quad, this.trace);
+    this.rayScene = createQuadScene(this.quad, this.ray);
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
     this.displayScene = createQuadScene(this.quad, this.display);
     this.postScene = createQuadScene(this.quad, this.post);
@@ -358,6 +377,30 @@ class VoxelPathTracer {
     this.maxSamples = settings.ptMaxSamples;
     const bounces = settings.ptMaxBounces;
     this.bouncesEffective = bounces;
+
+    if (settings.ptMode !== this.mode) {
+      this.mode = settings.ptMode;
+      // The picture of the other mode cannot be reused.
+      this.moving = false;
+      this.hasSnapshot = false;
+      this.refineSteps = 0;
+      this.settledSeconds = CAMERA_SETTLE_SECONDS;
+      this.samples = 0;
+      this.reportSamples(true);
+    }
+
+    if (this.mode === "ray") {
+      // The ray-traced picture is deterministic, so every frame is the final
+      // one: nothing has to be accumulated, warped or refined, and the picture
+      // while the camera moves is exactly the picture at rest.
+      this.writeUniforms(camera, settings, width, depth, bounces);
+      this.renderGuide(gl);
+      this.renderRayFrame(gl);
+      this.present(gl, camera, settings);
+      const state = useGame.getState();
+      if (state.pathTracingStatus !== "active") state.setPathTracingStatus("active");
+      return "active";
+    }
 
     // While the camera moves the converged picture is warped into the new view,
     // so the picture on screen stays the settled one instead of a noisy fresh
@@ -477,6 +520,7 @@ class VoxelPathTracer {
   dispose() {
     this.volume.dispose();
     this.trace.dispose();
+    this.ray.dispose();
     this.gbuf.dispose();
     this.display.dispose();
     this.post.dispose();
@@ -524,6 +568,7 @@ class VoxelPathTracer {
     u.uAspect.value = aspect;
     u.uRenderSize.value.set(width, depth);
     u.uMaxBounces.value = bounces;
+    u.uSampleClamp.value = SAMPLE_CLAMP;
 
     // Reproject against the previous frame's camera. uReproject itself is toggled
     // per-sample in traceSample (only the first sample of a frame reprojects the
@@ -605,6 +650,17 @@ class VoxelPathTracer {
     gl.render(this.gbufScene, this.quadCamera);
   }
 
+  // One deterministic ray-traced frame. It replaces the accumulation completely,
+  // so the picture is finished right away and the sample count is full.
+  private renderRayFrame(gl: THREE.WebGLRenderer) {
+    const write = this.targets[1 - this.current]!;
+    gl.setRenderTarget(write);
+    gl.render(this.rayScene, this.quadCamera);
+    this.current = 1 - this.current;
+    this.samples = this.maxSamples;
+    this.reportSamples(true);
+  }
+
   private traceSample(
     gl: THREE.WebGLRenderer,
     blend: number,
@@ -618,7 +674,6 @@ class VoxelPathTracer {
     const write = this.targets[1 - readIndex]!;
     this.traceUniforms.uPrev.value = read.texture;
     this.traceUniforms.uSampleIndex.value = this.jitterIndex++;
-    this.traceUniforms.uSampleClamp.value = SAMPLE_CLAMP;
     this.traceUniforms.uBlend.value = blend;
     this.traceUniforms.uWaterBlend.value = waterBlend;
     this.traceUniforms.uReproject.value = reproject ? 1 : 0;
@@ -694,10 +749,14 @@ class VoxelPathTracer {
     // While the camera moves the picture is the converged one, but the parts the
     // movement revealed are a single fresh sample. The denoiser works with a
     // lower sample count then, so those get smoothed without touching the rest.
+    // The ray-traced picture is finished in every frame, so the denoiser always
+    // works in its tight setting there.
     this.displayUniforms.uSamples.value =
-      this.moving || this.refineSteps > 0
-        ? Math.min(this.samples, MOVING_DENOISE_SAMPLES)
-        : this.samples;
+      this.mode === "ray"
+        ? this.maxSamples
+        : this.moving || this.refineSteps > 0
+          ? Math.min(this.samples, MOVING_DENOISE_SAMPLES)
+          : this.samples;
     this.displayUniforms.uExposure.value = s.exposure;
     this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
 

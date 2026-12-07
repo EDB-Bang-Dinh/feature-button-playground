@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 export type Weather = "clear" | "rain" | "storm" | "snow";
+export type PTMode = "path" | "ray";
 export type Settings = {
   time: number;
   daySpeed: number;
@@ -58,6 +59,7 @@ export type Settings = {
   hue: number;
   dpr: number;
   pathTracing: boolean;
+  ptMode: PTMode;
   ptResolutionScale: number;
   ptMaxSamples: number;
   ptMaxBounces: number;
@@ -122,6 +124,7 @@ export const DEFAULTS: Settings = {
   hue: 0,
   dpr: 1.5,
   pathTracing: true,
+  ptMode: "ray",
   ptResolutionScale: 1,
   ptMaxSamples: 128,
   ptMaxBounces: 6,
@@ -375,7 +378,7 @@ export type Ctl =
   | { k: keyof Settings; label: string; t: "bool" }
   | { k: keyof Settings; label: string; t: "num"; min: number; max: number; step: number }
   | { k: keyof Settings; label: string; t: "color" }
-  | { k: keyof Settings; label: string; t: "select"; opts: string[] };
+  | { k: keyof Settings; label: string; t: "select"; opts: string[]; labels?: Record<string, string> };
 
 export const GROUPS: { name: string; ctl: Ctl[] }[] = [
   {
@@ -456,6 +459,13 @@ export const GROUPS: { name: string; ctl: Ctl[] }[] = [
     name: "Hậu kỳ",
     ctl: [
       { k: "pathTracing", label: "Path tracing thật", t: "bool" },
+      {
+        k: "ptMode",
+        label: "Cách dựng hình",
+        t: "select",
+        opts: ["ray", "path"],
+        labels: { ray: "Ray tracing", path: "Path tracing" },
+      },
       { k: "ptResolutionScale", label: "Độ phân giải PT", t: "num", min: 0.5, max: 1, step: 0.05 },
       { k: "ptMaxSamples", label: "Số mẫu tối đa", t: "num", min: 32, max: 1024, step: 32 },
       { k: "ptMaxBounces", label: "Số lần nảy tối đa", t: "num", min: 1, max: 8, step: 1 },

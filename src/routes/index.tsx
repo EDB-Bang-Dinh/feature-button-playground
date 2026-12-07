@@ -39,15 +39,23 @@ function PtSamplesBadge() {
   const pathTracing = useGame((s) => s.pathTracing);
   const status = useGame((s) => s.pathTracingStatus);
   const samples = usePTStats((s) => s.samples);
+  const mode = useGame((s) => s.ptMode);
   if (!pathTracing) return null;
+  const ray = mode === "ray";
   return (
     <div className="flex items-center gap-2 rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 font-mono text-xs text-white shadow-lg backdrop-blur-md">
-      <span className="text-sky-300">PT</span>
-      <span>
-        {samples} <span className="text-white/50">mẫu</span>
-      </span>
+      <span className="text-sky-300">{ray ? "RT" : "PT"}</span>
+      {ray ? (
+        <span>
+          1 <span className="text-white/50">khung</span>
+        </span>
+      ) : (
+        <span>
+          {samples} <span className="text-white/50">mẫu</span>
+        </span>
+      )}
       <span className="text-white/40">·</span>
-      <span className="text-white/70">{PT_STATUS[status] ?? status}</span>
+      <span className="text-white/70">{ray ? "hoàn chỉnh" : (PT_STATUS[status] ?? status)}</span>
     </div>
   );
 }

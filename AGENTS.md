@@ -33,3 +33,4 @@ use the editor.
 
 - Voxel game: rules/settings in src/game/settings.ts (zustand), scene in src/game/World.tsx with one useFrame stepper reading useGame.getState(); every panel control must change a real render value (no fake toggles).
 - Path tracing: while the camera moves, keep the converged picture and warp it into the new view (one trace per frame, only for the depth); never trace more than one sample per frame while moving, and never show a raster preview — the moving picture must look like the settled one.
+- Two render modes (`ptMode` in src/game/settings.ts): `path` (stochastic, accumulated over frames) and `ray` (deterministic, every frame is already the final picture). The ray mode must stay grain-free — never put random sampling into it — and every panel control has to change a real render value in both modes.
