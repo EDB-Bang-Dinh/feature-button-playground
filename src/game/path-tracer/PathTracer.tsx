@@ -181,7 +181,6 @@ class VoxelRayTracer {
     uBloomIntensity: { value: 0.4 },
     uGodrays: { value: 1 },
     uFlare: { value: 1 },
-    uRayLod: { value: 0 },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -397,7 +396,7 @@ class VoxelRayTracer {
     gl.setRenderTarget(this.sceneTarget);
     gl.render(this.displayScene, this.quadCamera);
 
-    this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight, 2.0);
+    this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight);
 
     gl.setRenderTarget(null);
     gl.render(this.postScene, this.quadCamera);
@@ -411,7 +410,6 @@ class VoxelRayTracer {
     source: THREE.Texture,
     cssWidth: number,
     cssHeight: number,
-    rayLod: number,
   ) {
     const sunDir = sunDirection(s.time);
     this.sunWorld.copy(camera.position).addScaledVector(sunDir, 500);
@@ -430,7 +428,6 @@ class VoxelRayTracer {
     pu.uBloomIntensity.value = s.bloomIntensity;
     pu.uGodrays.value = s.godrays ? 1 : 0;
     pu.uFlare.value = s.godrays ? 1 : 0;
-    pu.uRayLod.value = rayLod;
   }
 }
 

@@ -696,10 +696,6 @@ uniform float uBloom;
 uniform float uBloomIntensity;
 uniform float uGodrays;
 uniform float uFlare;
-// Mip level of the source used for the god-ray march. The shafts are a stretched
-// copy of the bright area around the sun, so a blurred mip keeps single hot
-// pixels from turning into blocky streaks.
-uniform float uRayLod;
 in vec2 vUv;
 out vec4 fragColor;
 
@@ -715,12 +711,11 @@ vec3 brightPass(vec2 uv) {
   return c * b;
 }
 
-// Softer, wider bright source for the god rays, read from a blurred mip. The
-// tight threshold of the bloom pass picks up single hot pixels of the sky and
-// clouds; stretching those along the ray is what turns the shafts into blocky
-// pixel streaks.
+// Softer, wider bright source for the god rays. The mip is only one level down:
+// a deeper one turns the shafts into big square blocks, because every texel of
+// the source covers several screen pixels.
 vec3 rayBright(vec2 uv) {
-  vec3 c = textureLod(uPT, uv, uRayLod).rgb;
+  vec3 c = textureLod(uPT, uv, 1.0).rgb;
   float b = smoothstep(0.45, 0.92, luma(c));
   return c * b;
 }
@@ -746,22 +741,24 @@ void main() {
   // God rays: march from the pixel toward the sun, accumulating bright taps.
   // Two taps per step (the second half a step further along the ray) smooth the
   // high frequency detail along the ray, so the shafts stay smooth instead of
-  // showing individual pixels.
+  // showing individual pixels. The start of the march is offset per pixel by a
+  // fixed hash, so the steps do not line up into visible bands.
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 16.0;
-    vec2 uv = vUv;
+    vec2 delta = (uSunScreen - vUv) / 48.0;
+    float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    vec2 uv = vUv + delta * jitter;
     float illum = 1.0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 48; i++) {
       uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
         vec3 a = rayBright(uv);
         vec3 b = rayBright(uv + delta * 0.5);
         rays += (a + b) * 0.5 * illum;
       }
-      illum *= 0.88;
+      illum *= 0.96;
     }
-    rays /= 16.0;
+    rays /= 48.0;
   }
 
   // Lens flare: ghost chain through the screen centre + halo + starburst.
