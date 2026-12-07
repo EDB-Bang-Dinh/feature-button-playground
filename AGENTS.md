@@ -33,3 +33,4 @@ use the editor.
 
 - Voxel game: rules/settings in src/game/settings.ts (zustand), scene in src/game/World.tsx with one useFrame stepper reading useGame.getState(); every panel control must change a real render value (no fake toggles).
 - Ray tracing only (src/game/path-tracer): the renderer is deterministic, every frame is already the final picture. Keep it grain-free — never put random sampling into it, never accumulate samples over frames, and never show a raster preview; the moving picture must look exactly like the settled one. Every panel control has to change a real render value.
+- Shadows come from the voxel distance field (src/game/path-tracer/voxel-volume.ts, `buildVoxelDistanceField`) and are marched in the shader. Do not go back to a few binary shadow rays: they quantise the penumbra into visible steps and turn into grain once the primary ray is jittered per pixel.
