@@ -3,7 +3,7 @@ import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { useGame, type Settings } from "../settings";
 import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
-import { buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
+import { buildVoxelDistanceField, buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
 import {
   DISPLAY_FRAGMENT,
   FULLSCREEN_VERTEX,
@@ -91,8 +91,18 @@ class VoxelRayTracer {
     VOXEL_GRID.z,
   );
 
+  // Distance to the nearest solid cell for every cell of the same grid. The
+  // shadow march reads it to get a smooth penumbra out of the voxel geometry.
+  private readonly distField = new THREE.Data3DTexture(
+    buildVoxelDistanceField(getVoxelScene()),
+    VOXEL_GRID.x,
+    VOXEL_GRID.y,
+    VOXEL_GRID.z,
+  );
+
   private readonly traceUniforms = {
     uVolume: { value: this.volume },
+    uDist: { value: this.distField },
     uGridOrigin: { value: VOXEL_GRID_ORIGIN.clone() },
     uCamPos: { value: new THREE.Vector3() },
     uCamForward: { value: new THREE.Vector3() },
@@ -203,6 +213,13 @@ class VoxelRayTracer {
     this.volume.generateMipmaps = false;
     this.volume.unpackAlignment = 1;
     this.volume.needsUpdate = true;
+    this.distField.format = THREE.RGBAFormat;
+    this.distField.type = THREE.HalfFloatType;
+    this.distField.minFilter = THREE.LinearFilter;
+    this.distField.magFilter = THREE.LinearFilter;
+    this.distField.generateMipmaps = false;
+    this.distField.unpackAlignment = 1;
+    this.distField.needsUpdate = true;
     this.quad.setAttribute("position", new THREE.BufferAttribute(QUAD_VERTICES, 3));
     this.rayScene = createQuadScene(this.quad, this.ray);
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
@@ -239,6 +256,7 @@ class VoxelRayTracer {
 
   dispose() {
     this.volume.dispose();
+    this.distField.dispose();
     this.ray.dispose();
     this.gbuf.dispose();
     this.display.dispose();

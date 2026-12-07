@@ -170,6 +170,10 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
 const SCENE =
   COMMON +
   /* glsl */ `
+// Distance field of the same voxel grid: the distance from a point to the
+// nearest solid cell. It turns the binary shadow tests into a continuous
+// gradient, so the penumbra is smooth instead of stepped.
+uniform highp sampler3D uDist;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 uniform float uSunRadius;
@@ -199,9 +203,33 @@ struct Hit {
   vec3 emission;
 };
 
-bool occluded(vec3 worldOrigin, vec3 dir, float maxDistance) {
-  float t; ivec3 c; vec3 n; vec3 a;
-  return dda(worldOrigin - uGridOrigin, dir, maxDistance, t, c, n, a);
+// The angular size of the sun drives how wide its penumbra is.
+float sunSoftness() {
+  return 1.0 / max(tan(uSunRadius), 0.02);
+}
+
+// Soft shadow. A handful of binary shadow rays would quantise the penumbra
+// into visible steps and, together with the per-pixel offset of the primary
+// ray, into grain. Marching the distance field instead gives a continuous
+// penumbra: the visibility follows how close the ray passes to the geometry.
+// softness is the angular size of the light, 1 / tan(angular radius).
+float softShadow(vec3 origin, vec3 normal, vec3 dir, float softness, float maxDistance, int steps, float minStep) {
+  vec3 ro = origin + normal * 0.05;
+  float res = 1.0;
+  float t = 0.15;
+  for (int i = 0; i < 64; i++) {
+    if (i >= steps) break;
+    vec3 g = ro + dir * t - uGridOrigin;
+    // Outside the voxel grid there is no geometry left to cast a shadow.
+    if (any(lessThan(g, vec3(0.0))) || any(greaterThan(g, vec3(GRID)))) break;
+    float h = texture(uDist, g / vec3(GRID)).r;
+    if (h < 0.02) return 0.0;
+    res = min(res, softness * h / t);
+    if (res < 0.005) break;
+    t += clamp(h * 0.75, minStep, 3.0);
+    if (t > maxDistance) break;
+  }
+  return clamp(res, 0.0, 1.0);
 }
 
 Hit intersectScene(vec3 ro, vec3 rd) {
@@ -331,10 +359,11 @@ vec3 clampRadiance(vec3 r) {
 
 // Deterministic ray tracer.
 //
-// Nothing here is random: the sun gets a fixed set of shadow rays, every torch
-// one shadow ray, and the indirect light a fixed set of rays over the hemisphere.
-// One frame is therefore already the final image - no grain at all, and the
-// picture while the camera moves is exactly the picture at rest.
+// Nothing here is random: the sun and the torches get their shadows from a
+// continuous march of the distance field, and the indirect light a fixed set of
+// rays over the hemisphere. One frame is therefore already the final image -
+// no grain at all, and the picture while the camera moves is exactly the
+// picture at rest.
 //
 // The trade-off against a path tracer: the colour bleeding of the deep bounces
 // (the indirect light carries one bounce of colour) and the multiple mirror
@@ -343,19 +372,6 @@ export const RAY_FRAGMENT =
   SCENE +
   /* glsl */ `
 out vec4 fragColor;
-
-const int RAY_SUN_SAMPLES = 4;
-
-// Fixed directions inside a cone: a Vogel disc, so the shadow of the sun gets
-// a soft edge without any randomness.
-vec3 fixedConeDirection(vec3 dir, float angularRadius, int index, int count) {
-  vec3 t, b;
-  orthonormalBasis(dir, t, b);
-  float fi = float(index);
-  float r = sqrt((fi + 0.5) / float(count)) * angularRadius;
-  float phi = fi * 2.39996323;
-  return normalize(dir + (t * cos(phi) + b * sin(phi)) * r);
-}
 
 // Fixed cosine weighted directions over the hemisphere of a normal.
 vec3 fixedHemisphere(vec3 n, int index, int count) {
@@ -367,18 +383,14 @@ vec3 fixedHemisphere(vec3 n, int index, int count) {
   return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - r * r)));
 }
 
-// Direct light: one shadow ray per light. The sun uses a few rays inside its
-// disc, so its shadow gets a penumbra.
+// Direct light: the sun and every torch are blocked by the distance field, so
+// the shadows come out as a smooth gradient instead of a few stepped levels.
 vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
   vec3 radiance = vec3(0.0);
   float sunNd = max(dot(n, uLightDir), 0.0);
   if (sunNd > 0.0 && dot(uLightColor, vec3(1.0)) > 0.0) {
-    float visible = 0.0;
-    for (int i = 0; i < RAY_SUN_SAMPLES; i++) {
-      vec3 sd = fixedConeDirection(uLightDir, uSunRadius, i, RAY_SUN_SAMPLES);
-      if (!occluded(p + n * SHADOW_EPSILON, sd, 1000.0)) visible += 1.0;
-    }
-    radiance += uLightColor * (sunNd / PI) * albedo * (visible / float(RAY_SUN_SAMPLES)) * waterAttenuation(p, uLightDir);
+    float visible = softShadow(p, n, uLightDir, sunSoftness(), 200.0, 48, 0.15);
+    radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
     for (int k = 0; k < TORCH_COUNT; k++) {
@@ -387,9 +399,9 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
       vec3 ld = lp * inversesqrt(d2);
       float ndl = max(dot(n, ld), 0.0);
       if (ndl <= 0.0) continue;
-      if (!occluded(p + n * SHADOW_EPSILON, ld, sqrt(d2) - 0.2)) {
-        radiance += uTorchColor * (ndl / (d2 + 1.0)) * (5.0 / PI) * albedo;
-      }
+      // The flame is a small sphere, so its penumbra widens with the distance.
+      float visible = softShadow(p, n, ld, sqrt(d2) / TORCH_FLAME_RADIUS, sqrt(d2) - 0.2, 24, 0.4);
+      radiance += uTorchColor * (ndl / (d2 + 1.0)) * (5.0 / PI) * albedo * visible;
     }
   }
   return radiance;
@@ -428,7 +440,7 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd) {
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5;
   vec3 c = albedo * bounce * 0.6;
   float ndl = max(dot(n, uLightDir), 0.0);
-  if (ndl > 0.0 && !occluded(p + n * SHADOW_EPSILON, uLightDir, 1000.0)) {
+  if (ndl > 0.0 && softShadow(p, n, uLightDir, sunSoftness(), 200.0, 48, 0.15) > 0.0) {
     c += albedo * uLightColor * (ndl / PI) * waterAttenuation(p, uLightDir);
   }
   return c;
@@ -452,7 +464,7 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
     // The sun glinting on the ripples.
     vec3 hv = normalize(uLightDir - rd);
     float glint = pow(max(dot(n, hv), 0.0), 90.0);
-    if (glint > 1e-4 && !occluded(p + n * SHADOW_EPSILON, uLightDir, 1000.0)) {
+    if (glint > 1e-4 && softShadow(p, n, uLightDir, sunSoftness(), 200.0, 48, 0.15) > 0.0) {
       col += uLightColor * glint;
     }
   }
