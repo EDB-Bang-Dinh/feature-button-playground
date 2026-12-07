@@ -341,6 +341,8 @@ function querySettings(): Partial<Settings> {
   const pt = params.get("pt");
   if (pt === "0") out.pathTracing = false;
   if (pt === "1") out.pathTracing = true;
+  const mode = params.get("mode");
+  if (mode === "ray" || mode === "path") out.ptMode = mode;
   const dpr = Number(params.get("dpr"));
   if (params.has("dpr") && Number.isFinite(dpr) && dpr > 0) out.dpr = dpr;
   return out;
