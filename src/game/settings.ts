@@ -1,7 +1,6 @@
 import { create } from "zustand";
 
 export type Weather = "clear" | "rain" | "storm" | "snow";
-export type PTMode = "path" | "ray";
 export type Settings = {
   time: number;
   daySpeed: number;
@@ -59,9 +58,7 @@ export type Settings = {
   hue: number;
   dpr: number;
   pathTracing: boolean;
-  ptMode: PTMode;
   ptResolutionScale: number;
-  ptMaxSamples: number;
   ptMaxBounces: number;
   ptDenoiser: boolean;
   ptAdaptiveRes: boolean;
@@ -124,9 +121,7 @@ export const DEFAULTS: Settings = {
   hue: 0,
   dpr: 1.5,
   pathTracing: true,
-  ptMode: "ray",
   ptResolutionScale: 1,
-  ptMaxSamples: 128,
   ptMaxBounces: 6,
   ptDenoiser: true,
   ptAdaptiveRes: true,
@@ -182,7 +177,6 @@ export const PRESETS: Record<string, Partial<Settings>> = {
     grain: false,
     chroma: false,
     ptResolutionScale: 0.6,
-    ptMaxSamples: 96,
     ptMaxBounces: 2,
   },
   Balanced: {
@@ -198,7 +192,6 @@ export const PRESETS: Record<string, Partial<Settings>> = {
     waterSegments: 40,
     dpr: 1,
     ptResolutionScale: 0.75,
-    ptMaxSamples: 128,
     ptMaxBounces: 3,
   },
   "High Quality": {
@@ -212,7 +205,6 @@ export const PRESETS: Record<string, Partial<Settings>> = {
     waterSegments: 96,
     dpr: 1.25,
     ptResolutionScale: 1,
-    ptMaxSamples: 256,
     ptMaxBounces: 4,
   },
   "Ultra Realistic": {
@@ -229,7 +221,6 @@ export const PRESETS: Record<string, Partial<Settings>> = {
     saturation: 0.1,
     contrast: 0.1,
     ptResolutionScale: 1,
-    ptMaxSamples: 512,
     ptMaxBounces: 5,
   },
   "RTX Cinematic": {
@@ -271,7 +262,6 @@ export const PRESETS: Record<string, Partial<Settings>> = {
     contrast: 0.08,
     dpr: 2,
     ptResolutionScale: 1,
-    ptMaxSamples: 512,
     ptMaxBounces: 5,
     ptDenoiser: true,
   },
@@ -328,7 +318,7 @@ export const PRESETS: Record<string, Partial<Settings>> = {
   },
 };
 
-export type PathTracingStatus = "disabled" | "building" | "settling" | "active" | "error";
+export type PathTracingStatus = "disabled" | "building" | "active" | "error";
 
 // ?preset=Performance | ?pt=0 | ?dpr=1 — cho phép mở bản nhẹ (tắt path tracing)
 // mà không phải chỉnh tay trong bảng settings.
@@ -341,8 +331,6 @@ function querySettings(): Partial<Settings> {
   const pt = params.get("pt");
   if (pt === "0") out.pathTracing = false;
   if (pt === "1") out.pathTracing = true;
-  const mode = params.get("mode");
-  if (mode === "ray" || mode === "path") out.ptMode = mode;
   const dpr = Number(params.get("dpr"));
   if (params.has("dpr") && Number.isFinite(dpr) && dpr > 0) out.dpr = dpr;
   return out;
@@ -369,18 +357,11 @@ export const useGame = create<Store>((set) => ({
   },
 }));
 
-// Render-time stats kept in a separate store so frequent sample-count updates
-// never re-render World (which subscribes to the whole useGame store).
-export const usePTStats = create<{ samples: number; setSamples: (n: number) => void }>((set) => ({
-  samples: 0,
-  setSamples: (samples) => set({ samples }),
-}));
-
 export type Ctl =
   | { k: keyof Settings; label: string; t: "bool" }
   | { k: keyof Settings; label: string; t: "num"; min: number; max: number; step: number }
   | { k: keyof Settings; label: string; t: "color" }
-  | { k: keyof Settings; label: string; t: "select"; opts: string[]; labels?: Record<string, string> };
+  | { k: keyof Settings; label: string; t: "select"; opts: string[] };
 
 export const GROUPS: { name: string; ctl: Ctl[] }[] = [
   {
@@ -460,17 +441,9 @@ export const GROUPS: { name: string; ctl: Ctl[] }[] = [
   {
     name: "Hậu kỳ",
     ctl: [
-      { k: "pathTracing", label: "Path tracing thật", t: "bool" },
-      {
-        k: "ptMode",
-        label: "Cách dựng hình",
-        t: "select",
-        opts: ["ray", "path"],
-        labels: { ray: "Ray tracing", path: "Path tracing" },
-      },
+      { k: "pathTracing", label: "Ray tracing thật", t: "bool" },
       { k: "ptResolutionScale", label: "Độ phân giải PT", t: "num", min: 0.5, max: 1, step: 0.05 },
-      { k: "ptMaxSamples", label: "Số mẫu tối đa", t: "num", min: 32, max: 1024, step: 32 },
-      { k: "ptMaxBounces", label: "Số lần nảy tối đa", t: "num", min: 1, max: 8, step: 1 },
+      { k: "ptMaxBounces", label: "Số tia gián tiếp", t: "num", min: 2, max: 12, step: 1 },
       { k: "ptDenoiser", label: "Bộ khử nhiễu", t: "bool" },
       { k: "bloom", label: "Bloom", t: "bool" },
       { k: "bloomIntensity", label: "Cường độ bloom", t: "num", min: 0, max: 4, step: 0.05 },

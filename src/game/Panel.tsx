@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Switch } from "@/components/ui/switch";
 import { Slider } from "@/components/ui/slider";
-import { GROUPS, PRESETS, useGame, usePTStats, type Settings } from "./settings";
+import { GROUPS, PRESETS, useGame, type Settings } from "./settings";
 
 const WEATHER: Record<string, string> = { clear: "Nắng", rain: "Mưa", storm: "Bão", snow: "Tuyết" };
 const PATH_TRACING_UNSUPPORTED: ReadonlySet<keyof Settings> = new Set([
@@ -49,21 +49,16 @@ const PATH_TRACING_UNSUPPORTED: ReadonlySet<keyof Settings> = new Set([
 
 export function Panel() {
   const s = useGame();
-  const samples = usePTStats((st) => st.samples);
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState(0);
   const g = GROUPS[tab]!;
   const pathTracingMessage =
     s.pathTracingStatus === "error"
-      ? "Path tracing không khả dụng; ứng dụng đã quay về render thường."
+      ? "Ray tracing không khả dụng; ứng dụng đã quay về render thường."
       : s.pathTracing
-        ? s.ptMode === "ray"
-          ? "Ray tracing: mỗi khung hình đã là hình hoàn chỉnh, không nhiễu hạt."
-          : s.pathTracingStatus === "building"
-            ? "Đang khởi động path tracer…"
-            : s.pathTracingStatus === "settling"
-              ? "Path tracing đang chờ hình ổn định; đang hiển thị ảnh xem trước."
-              : "Path tracing đang tích lũy mẫu."
+        ? s.pathTracingStatus === "building"
+          ? "Đang khởi động ray tracer…"
+          : "Ray tracing tất định: mỗi khung hình đã là hình hoàn chỉnh, không nhiễu hạt."
         : "Render thường";
 
   return (
@@ -98,37 +93,9 @@ export function Panel() {
                 {pathTracingMessage}
               </p>
               {s.pathTracing && (
-                <div className="mt-2">
-                  {s.ptMode === "ray" ? (
-                    <p className="text-[11px] leading-relaxed text-muted-foreground">
-                      Ray tracing tất định: không có bước tích lũy mẫu, mỗi khung hình là ảnh
-                      hoàn chỉnh.
-                    </p>
-                  ) : (
-                    <>
-                      <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
-                        <span>Samples</span>
-                        <span className="font-mono text-primary">
-                          {samples} / {s.ptMaxSamples}
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full bg-primary transition-[width] duration-100"
-                          style={{
-                            width: `${Math.min(100, (samples / Math.max(1, s.ptMaxSamples)) * 100)}%`,
-                          }}
-                        />
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-              {s.pathTracing && (
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-                  {s.ptMode === "ray"
-                    ? "Chuyển sang Path tracing trong tab Hậu kỳ để so sánh; các mục không tương thích sẽ bị khóa."
-                    : "Khi máy quay dừng, path tracing sẽ tự hội tụ lại; các mục không tương thích sẽ bị khóa."}
+                  Ray tracing tất định: không có bước tích lũy mẫu, mỗi khung hình là ảnh
+                  hoàn chỉnh. Các mục không tương thích sẽ bị khóa.
                 </p>
               )}
             </div>
@@ -196,7 +163,7 @@ export function Panel() {
                             onClick={() => set(o)}
                             className={v === o ? "panel-tab panel-tab-on" : "panel-tab"}
                           >
-                            {c.labels?.[o] ?? WEATHER[o] ?? o}
+                            {WEATHER[o] ?? o}
                           </button>
                         ))}
                       </div>

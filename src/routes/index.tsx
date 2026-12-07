@@ -4,12 +4,11 @@ import { Suspense, useEffect, useRef } from "react";
 import { FpsCounter } from "@/game/FpsCounter";
 import { World } from "@/game/World";
 import { Panel } from "@/game/Panel";
-import { useGame, usePTStats } from "@/game/settings";
+import { useGame } from "@/game/settings";
 
 const PT_STATUS: Record<string, string> = {
   building: "khởi động",
-  settling: "ổn định",
-  active: "tích lũy",
+  active: "hoàn chỉnh",
   error: "lỗi",
   disabled: "tắt",
 };
@@ -38,24 +37,15 @@ function FpsLock() {
 function PtSamplesBadge() {
   const pathTracing = useGame((s) => s.pathTracing);
   const status = useGame((s) => s.pathTracingStatus);
-  const samples = usePTStats((s) => s.samples);
-  const mode = useGame((s) => s.ptMode);
   if (!pathTracing) return null;
-  const ray = mode === "ray";
   return (
     <div className="flex items-center gap-2 rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 font-mono text-xs text-white shadow-lg backdrop-blur-md">
-      <span className="text-sky-300">{ray ? "RT" : "PT"}</span>
-      {ray ? (
-        <span>
-          1 <span className="text-white/50">khung</span>
-        </span>
-      ) : (
-        <span>
-          {samples} <span className="text-white/50">mẫu</span>
-        </span>
-      )}
+      <span className="text-sky-300">RT</span>
+      <span>
+        1 <span className="text-white/50">khung</span>
+      </span>
       <span className="text-white/40">·</span>
-      <span className="text-white/70">{ray ? "hoàn chỉnh" : (PT_STATUS[status] ?? status)}</span>
+      <span className="text-white/70">{PT_STATUS[status] ?? status}</span>
     </div>
   );
 }
@@ -64,17 +54,17 @@ export const Route = createFileRoute("/")({
   ssr: false,
   head: () => ({
     meta: [
-      { title: "Voxel Shader — Path Tracing thời gian thực" },
+      { title: "Voxel Shader — Ray Tracing thời gian thực" },
       {
         name: "description",
         content:
-          "Thế giới voxel với phản chiếu path tracing đa lần nảy, ánh sáng môi trường và bảng điều khiển shader.",
+          "Thế giới voxel với phản chiếu ray tracing đa lần nảy, ánh sáng môi trường và bảng điều khiển shader.",
       },
-      { property: "og:title", content: "Voxel Shader — Path Tracing thời gian thực" },
+      { property: "og:title", content: "Voxel Shader — Ray Tracing thời gian thực" },
       {
         property: "og:description",
         content:
-          "Khám phá thế giới voxel với phản chiếu path tracing, ánh sáng môi trường và nước vật lý.",
+          "Khám phá thế giới voxel với phản chiếu ray tracing, ánh sáng môi trường và nước vật lý.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
