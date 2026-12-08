@@ -189,10 +189,11 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
     g.setIndex([0, 2, 1, 2, 3, 1, 4, 6, 5, 6, 7, 5]);
     return g;
   }, []);
+  const enableShadows = !pathTracing;
   return (
     <group>
       {terrainChunks.map(({ key, geometry }) => (
-        <mesh key={key} geometry={geometry} castShadow receiveShadow>
+        <mesh key={key} geometry={geometry} castShadow={enableShadows} receiveShadow={enableShadows}>
           <meshStandardMaterial map={tex} roughness={0.94} vertexColors />
         </mesh>
       ))}
@@ -200,8 +201,8 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
         ref={tRef}
         args={[undefined, undefined, trunks.length]}
         frustumCulled={false}
-        castShadow
-        receiveShadow
+        castShadow={enableShadows}
+        receiveShadow={enableShadows}
       >
         <boxGeometry />
         <meshStandardMaterial color="#5b3d22" map={tex} roughness={0.9} />
@@ -210,14 +211,14 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
         ref={lRef}
         args={[boxGeo, leafMat, leaves.length]}
         frustumCulled={false}
-        castShadow
-        receiveShadow
+        castShadow={enableShadows}
+        receiveShadow={enableShadows}
       />
       <instancedMesh
         ref={gRef}
         args={[crossGeo, grassMat, grass.length]}
         frustumCulled={false}
-        receiveShadow
+        receiveShadow={enableShadows}
       />
     </group>
   );
@@ -414,6 +415,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
 
 export function World() {
   const s = useGame();
+  const enableShadows = !s.pathTracing && s.shadows;
   const { scene, setDpr } = useThree();
   useEffect(() => setDpr(s.dpr), [s.dpr, setDpr]);
   const sun = useRef<THREE.DirectionalLight>(null),
@@ -584,7 +586,7 @@ export function World() {
           : g.moonIntensity * Math.min(-sunDir.y * 4, 1)) *
         dim *
         g.exposure;
-      sun.current.castShadow = g.shadows;
+      sun.current.castShadow = !g.pathTracing && g.shadows;
       sun.current.shadow.radius = g.shadowSoftness;
       sun.current.shadow.blurSamples = 8;
     }
@@ -701,7 +703,7 @@ export function World() {
           ref={waterRef}
           position={[0, WATER + 0.08, 0]}
           rotation-x={-Math.PI / 2}
-          receiveShadow
+          receiveShadow={enableShadows}
         >
           <planeGeometry args={[SIZE, SIZE, s.waterSegments, s.waterSegments]} />
           {rasterLook ? (
@@ -788,7 +790,7 @@ export function World() {
           const y = Math.max(height(x, z), WATER) + 1;
           return (
             <group key={i} position={[x, y, z]}>
-              <mesh position={[0, 0.1, 0]} castShadow>
+              <mesh position={[0, 0.1, 0]} castShadow={enableShadows}>
                 <boxGeometry args={[0.15, 0.8, 0.15]} />
                 <meshStandardMaterial color="#6b4a2b" />
               </mesh>

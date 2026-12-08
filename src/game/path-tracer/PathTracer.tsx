@@ -57,8 +57,8 @@ function createFloatTarget(width: number, depth: number) {
   return new THREE.WebGLRenderTarget(width, depth, {
     type: THREE.FloatType,
     format: THREE.RGBAFormat,
-    minFilter: THREE.NearestFilter,
-    magFilter: THREE.NearestFilter,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
     depthBuffer: false,
     stencilBuffer: false,
   });
@@ -68,8 +68,8 @@ function createByteTarget(width: number, depth: number) {
   return new THREE.WebGLRenderTarget(width, depth, {
     type: THREE.UnsignedByteType,
     format: THREE.RGBAFormat,
-    minFilter: THREE.NearestFilter,
-    magFilter: THREE.NearestFilter,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
     depthBuffer: false,
     stencilBuffer: false,
   });

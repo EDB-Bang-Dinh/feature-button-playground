@@ -76,9 +76,9 @@ void orthonormalBasis(vec3 n, out vec3 tangent, out vec3 bitangent) {
 
 vec3 safeDirection(vec3 d) {
   return vec3(
-    abs(d.x) < 1e-6 ? 1e-6 : d.x,
-    abs(d.y) < 1e-6 ? 1e-6 : d.y,
-    abs(d.z) < 1e-6 ? 1e-6 : d.z
+    abs(d.x) < 1e-6 ? (d.x < 0.0 ? -1e-6 : 1e-6) : d.x,
+    abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
+    abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
   );
 }
 
@@ -134,7 +134,7 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
     return true;
   }
 
-  for (int i = 0; i < 256; i++) {
+  for (int i = 0; i < 200; i++) {
     if (tNext.x <= tNext.y && tNext.x <= tNext.z) {
       hitT = tNext.x;
       cell.x += stepI.x;
@@ -345,9 +345,9 @@ vec3 waterAttenuation(vec3 p, vec3 lightDir) {
 // and negatives, which would otherwise show up as persistent black/white
 // speckles (notably over water and underwater).
 vec3 clampRadiance(vec3 r) {
-  if (r.x != r.x) r.x = 0.0;
-  if (r.y != r.y) r.y = 0.0;
-  if (r.z != r.z) r.z = 0.0;
+  if (r.x != r.x || abs(r.x) > 1e10) r.x = 0.0;
+  if (r.y != r.y || abs(r.y) > 1e10) r.y = 0.0;
+  if (r.z != r.z || abs(r.z) > 1e10) r.z = 0.0;
   r = max(r, vec3(0.0));
   float luma = dot(r, vec3(0.2126, 0.7152, 0.0722));
   float limit = max(uSampleClamp, 0.05);
