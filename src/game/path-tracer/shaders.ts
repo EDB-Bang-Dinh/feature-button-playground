@@ -274,7 +274,7 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float band = pow(1.0 - up, 7.0);
   c += vec3(1.0, 0.5, 0.3) * band * (0.25 + 0.9 * toSun) * uDayFactor;
   float sd = max(dot(d, uLightDir), 0.0);
-  c += uLightColor * (0.25 * pow(sd, 10.0) + 1.5 * pow(sd, 350.0));
+  c += uLightColor * (0.25 * pow(sd, 10.0) + (withDisk ? 1.5 * pow(sd, 350.0) : 0.0));
   if (withDisk) c += uLightColor * smoothstep(0.99985, 0.99995, sd) * 8.0;
   float night = 1.0 - uDayFactor;
   if (night > 0.05) {
@@ -412,7 +412,7 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   float fresnel = fresnelDielectric(cosI, eta);
   float reflectance = clamp(0.22 + 0.78 * fresnel, 0.0, 1.0);
 
-  vec3 reflected = secondaryRadiance(p + n * SHADOW_EPSILON, reflect(rd, n), true);
+  vec3 reflected = secondaryRadiance(p + n * SHADOW_EPSILON, reflect(rd, n), false);
   vec3 col = reflected * reflectance + uWaterAmbient * (1.0 - reflectance);
 
   if (fromAbove) {
