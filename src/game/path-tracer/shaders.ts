@@ -359,10 +359,12 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo, out float sunVis) {
   vec3 radiance = vec3(0.0);
   sunVis = 1.0;
   float sunNd = max(dot(n, uLightDir), 0.0);
-  if (sunNd > 0.0 && dot(uLightColor, vec3(1.0)) > 0.0) {
+  if (dot(uLightColor, vec3(1.0)) > 0.0) {
     float visible = softShadow(p, n, uLightDir, sunSoftness(), 80.0);
     sunVis = visible;
-    radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
+    if (sunNd > 0.0) {
+      radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
+    }
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
     for (int k = 0; k < TORCH_COUNT; k++) {
