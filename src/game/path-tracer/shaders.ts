@@ -462,7 +462,6 @@ void main() {
   } else {
     vec3 p = uCamPos + dir * primaryT;
     radiance = vec3(softShadow(p, hit.normal, uLightDir, sunSoftness(), 80.0));
-    radiance += rayDirect(p, hit.normal, hit.albedo) + rayIndirect(p, hit.normal, hit.albedo);
   }
 
   if (submerged) {
