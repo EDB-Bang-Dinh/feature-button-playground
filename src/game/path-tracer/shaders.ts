@@ -370,15 +370,14 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo) {
   }
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5 * ao;
 
-  // One indirect bounce per sample: a cosine-ish direction over the hemisphere,
-  // rotated per pixel so the samples are not the same set for every fragment.
+  // One indirect bounce per sample: a cosine-ish direction over the hemisphere.
+  // The directions are fixed, so neighbouring pixels get the same estimate and
+  // the image stays free of per-pixel noise.
   int count = clamp(uMaxBounces, 0, 6);
   vec3 indirect = vec3(0.0);
-  float rot = hash21(gl_FragCoord.xy) * 2.0 * PI;
   for (int i = 0; i < 6; i++) {
     if (i >= count) break;
-    vec3 d = fixedHemisphere(n, i, count);
-    vec3 rd = d * cos(rot) + cross(n, d) * sin(rot);
+    vec3 rd = fixedHemisphere(n, i, count);
     vec3 rad = secondaryRadiance(p + n * SHADOW_EPSILON, rd, false);
     indirect += rad * albedo * 0.5;
   }
@@ -643,7 +642,7 @@ void main() {
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
     vec2 delta = (uSunScreen - vUv) / 48.0;
-    float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    float jitter = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y));
     vec2 uv = vUv + delta * jitter;
     float illum = 1.0;
     for (int i = 0; i < 48; i++) {
