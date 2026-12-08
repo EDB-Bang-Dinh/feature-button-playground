@@ -81,7 +81,7 @@ function Game() {
       <Canvas
         shadows="soft"
         frameloop="demand"
-        camera={{ position: [10, 9.5, -10], rotation: [-0.1, 0, 0], fov: 78, far: 2000 }}
+        camera={{ position: [10, 9.5, -10], rotation: [-0.1, Math.PI, 0], fov: 78, far: 2000 }}
         gl={{ antialias: true, powerPreference: "high-performance" }}
         onCreated={({ gl }) =>
           gl.domElement.parentElement?.parentElement?.setAttribute("data-scene-ready", "1")
