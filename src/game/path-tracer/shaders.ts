@@ -355,11 +355,13 @@ vec3 fixedHemisphere(vec3 n, int index, int count) {
   return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - r * r)));
 }
 
-vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
+vec3 rayDirect(vec3 p, vec3 n, vec3 albedo, out float sunVis) {
   vec3 radiance = vec3(0.0);
+  sunVis = 1.0;
   float sunNd = max(dot(n, uLightDir), 0.0);
   if (sunNd > 0.0 && dot(uLightColor, vec3(1.0)) > 0.0) {
     float visible = softShadow(p, n, uLightDir, sunSoftness(), 80.0);
+    sunVis = visible;
     radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
@@ -378,7 +380,7 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
 
 vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk);
 
-vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo) {
+vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
   vec3 g = p - uGridOrigin;
   float ao = 1.0;
   if (g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0 && g.x <= float(GRID.x) && g.y <= float(GRID.y) && g.z <= float(GRID.z)) {
@@ -387,7 +389,10 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo) {
     float d = texture(uDist, clamp(g / vec3(GRID), 0.0, 1.0)).r;
     ao = clamp(d * 0.2 + 0.5, 0.25, 1.0);
   }
-  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5 * ao;
+  // Sky occlusion: a point the sun cannot reach also sees less of the sky, so
+  // the ambient falls off inside a shadow instead of filling it in.
+  float skyOcc = mix(0.35, 1.0, sunVis);
+  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5 * ao * skyOcc;
 
   // One indirect bounce per sample: a cosine-ish direction over the hemisphere.
   // The directions are fixed, so neighbouring pixels get the same estimate and
@@ -461,7 +466,8 @@ void main() {
     radiance = rayWater(uCamPos + dir * primaryT, hit.normal, dir);
   } else {
     vec3 p = uCamPos + dir * primaryT;
-    radiance = rayDirect(p, hit.normal, hit.albedo) + rayIndirect(p, hit.normal, hit.albedo);
+    float sunVis = 1.0;
+    radiance = rayDirect(p, hit.normal, hit.albedo, sunVis) + rayIndirect(p, hit.normal, hit.albedo, sunVis);
   }
 
   if (submerged) {
