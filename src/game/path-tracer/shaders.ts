@@ -214,16 +214,17 @@ float sunSoftness() {
 // penumbra: the visibility follows how close the ray passes to the geometry.
 // softness is the angular size of the light, 1 / tan(angular radius).
 float softShadow(vec3 origin, vec3 normal, vec3 dir, float softness, float maxDistance, int steps, float minStep) {
-  vec3 ro = origin + normal * 0.05;
+  vec3 ro = origin + normal * 0.02;
   float res = 1.0;
-  float t = 0.15;
+  float t = 0.05;
   for (int i = 0; i < 64; i++) {
     if (i >= steps) break;
     vec3 g = ro + dir * t - uGridOrigin;
     // Outside the voxel grid there is no geometry left to cast a shadow.
     if (any(lessThan(g, vec3(0.0))) || any(greaterThan(g, vec3(GRID)))) break;
     float h = texture(uDist, g / vec3(GRID)).r;
-    if (h < 0.02) return 0.0;
+    // The field is signed: a negative value means the ray is inside geometry.
+    if (h < 0.0) return 0.0;
     res = min(res, softness * h / t);
     if (res < 0.005) break;
     t += clamp(h * 0.75, minStep, 3.0);
