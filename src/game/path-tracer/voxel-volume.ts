@@ -163,12 +163,17 @@ function nearestSites(mask: Uint8Array, GX: number, GY: number, GZ: number): Sit
   return { sq, x: siteX, y: siteY, z: siteZ };
 }
 
-// Distance field of the voxel grid: for every cell, the distance to the centre
-// of the nearest solid cell and where that centre is. The shadow march uses
-// the position to test whether that solid sits in front of the ray and how
-// wide it looks, so the penumbra follows the real shape of the sun disc. The
-// distance itself is exact (Felzenszwalb & Huttenlocher); a chamfer
-// approximation would quantise the field and show up as facets in the penumbra.
+// Distance field of the voxel grid: for every cell, the distance from its
+// centre to the nearest solid surface. The shadow march needs the clearance
+// to the geometry, not to a cell centre: how far the light ray passes from
+// the surface is what decides how much of the sun disc the geometry covers,
+// and therefore how wide the penumbra is.
+//
+// The search for the closest surface starts from the cell whose centre is the
+// nearest solid one (found with the exact distance transform below) and looks
+// in a small window around it: a cell that is only diagonally next to it can
+// have the closer surface. A chamfer approximation would quantise the field
+// and show up as facets in the penumbra.
 export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
   const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
   const cells = GX * GY * GZ;
@@ -188,30 +193,45 @@ export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
 
   const sites = nearestSites(solid, GX, GY, GZ);
 
-  // Red channel: the distance to the nearest solid cell centre. Green, blue and
-  // alpha: the position of that centre in grid cells, so the shader can tell
-  // whether the solid is in front of the ray and how much of the sun disc it
-  // covers.
+  // Red channel: the distance to the nearest solid surface. The other channels
+  // are unused, the shader only reads the clearance.
   const out = new Uint16Array(cells * 4);
   for (let cz = 0; cz < GZ; cz++) {
     for (let cy = 0; cy < GY; cy++) {
       for (let cx = 0; cx < GX; cx++) {
         const i = index(cx, cy, cz);
+        if (solid[i]) {
+          out[i * 4] = 0;
+          continue;
+        }
         const sx = sites.x[i]!,
           sy = sites.y[i]!,
           sz = sites.z[i]!;
         if (sx < 0) {
           out[i * 4] = toHalf(MAX_FIELD_DISTANCE);
-          out[i * 4 + 1] = 0;
-          out[i * 4 + 2] = 0;
-          out[i * 4 + 3] = 0;
           continue;
         }
-        const dist = Math.min(Math.sqrt(sites.sq[i]!), MAX_FIELD_DISTANCE);
-        out[i * 4] = toHalf(dist);
-        out[i * 4 + 1] = toHalf(sx + 0.5);
-        out[i * 4 + 2] = toHalf(sy + 0.5);
-        out[i * 4 + 3] = toHalf(sz + 0.5);
+        const px = cx + 0.5,
+          py = cy + 0.5,
+          pz = cz + 0.5;
+        let best = MAX_FIELD_DISTANCE;
+        for (let dz = -2; dz <= 2; dz++) {
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const nx = sx + dx,
+                ny = sy + dy,
+                nz = sz + dz;
+              if (nx < 0 || ny < 0 || nz < 0 || nx >= GX || ny >= GY || nz >= GZ) continue;
+              if (!solid[index(nx, ny, nz)]) continue;
+              const ex = Math.max(Math.abs(px - (nx + 0.5)) - 0.5, 0);
+              const ey = Math.max(Math.abs(py - (ny + 0.5)) - 0.5, 0);
+              const ez = Math.max(Math.abs(pz - (nz + 0.5)) - 0.5, 0);
+              const d = Math.sqrt(ex * ex + ey * ey + ez * ez);
+              if (d < best) best = d;
+            }
+          }
+        }
+        out[i * 4] = toHalf(Math.min(best, MAX_FIELD_DISTANCE));
       }
     }
   }

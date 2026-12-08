@@ -195,41 +195,40 @@ struct Hit {
 float sunSoftness() {
   return tan(uSunRadius);
 }
-// Soft shadow marched through the voxel distance field. The sun is a disc, not
-// a point: a surface that sits inside the cone of that disc covers part of it,
-// which is what gives the penumbra its width. The field holds the position of
-// the nearest solid cell centre, so the shader can measure the angle between
-// the ray and that centre and compare it with the angular size of the cell
-// plus the angular size of the sun. Solids behind the ray (the ground the
-// pixel stands on) are skipped, so a low sun no longer darkens flat ground.
+// The shape of a shadow comes from the voxel grid itself: a traversal along
+// the light ray finds the first solid cell it meets, so the shadow lands
+// exactly where the geometry blocks the light. A distance field alone cannot
+// do that, because a cell corner is shared by four cells and the field, which
+// is sampled at cell centres, never reaches zero there.
+//
+// The distance field then gives the penumbra its width. The sun is a disc, so
+// a surface that sits inside the cone of that disc covers part of it. The
+// clearance to the nearest solid surface says how much of the disc is covered:
+// a ray that passes a body closely sees it as a wide cone and is shadowed,
+// one that passes far away sees a narrow cone and stays lit.
 float softShadow(vec3 origin, vec3 normal, vec3 dir, float angRadius, float maxDistance) {
   vec3 ro = origin + normal * 0.08;
+
+  float hitT;
+  ivec3 hitCell;
+  vec3 hitNormal;
+  vec3 hitAlbedo;
+  if (dda(ro - uGridOrigin, dir, maxDistance, hitT, hitCell, hitNormal, hitAlbedo)) {
+    return 0.0;
+  }
+
   vec3 gridRo = ro - uGridOrigin;
+  float k = 1.0 / max(tan(angRadius), 1e-3);
   float res = 1.0;
-  float t = 0.12;
-  for (int i = 0; i < 64; i++) {
+  float t = 0.05;
+  for (int i = 0; i < 96; i++) {
     vec3 p = gridRo + dir * t;
     if (p.x < 0.0 || p.y < 0.0 || p.z < 0.0 || p.x > float(GRID.x) || p.y > float(GRID.y) || p.z > float(GRID.z)) break;
-    vec4 f = texture(uDist, p / vec3(GRID));
-    float h = f.r;
-    // The field reaches half a cell exactly at the face of a solid, so a value
-    // under that means the ray is inside geometry. It never dips that low in
-    // open air, which is what keeps diagonal edges free of dark patches.
-    if (h < 0.4) return 0.0;
-    vec3 toSolid = f.gba - p;
-    float len = length(toSolid);
-    if (len > 1e-4) {
-      float along = dot(toSolid, dir);
-      if (along > 0.0) {
-        float angle = acos(clamp(along / len, -1.0, 1.0));
-        // The cell is a unit cube, so it looks about as wide as its diagonal.
-        float cellAngle = atan(0.87 / len);
-        float covered = 1.0 - smoothstep(0.0, angRadius + cellAngle, angle);
-        res = min(res, 1.0 - covered);
-        if (res < 0.002) return 0.0;
-      }
-    }
-    t += clamp(h * 0.6, 0.05, 3.0);
+    float h = texture(uDist, p / vec3(GRID)).r;
+    if (h < 0.001) return 0.0;
+    res = min(res, (k * h) / t);
+    if (res < 0.002) return 0.0;
+    t += clamp(h * 0.7, 0.02, 3.0);
     if (t > maxDistance) break;
   }
   return clamp(res, 0.0, 1.0);
@@ -360,7 +359,7 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
   vec3 radiance = vec3(0.0);
   float sunNd = max(dot(n, uLightDir), 0.0);
   if (sunNd > 0.0 && dot(uLightColor, vec3(1.0)) > 0.0) {
-    float visible = softShadow(p, n, uLightDir, sunSoftness(), 200.0);
+    float visible = softShadow(p, n, uLightDir, sunSoftness(), 80.0);
     radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
@@ -383,10 +382,10 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo) {
   vec3 g = p - uGridOrigin;
   float ao = 1.0;
   if (g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0 && g.x <= float(GRID.x) && g.y <= float(GRID.y) && g.z <= float(GRID.z)) {
-    // The field measures to the centre of the nearest solid cell, so half a
-    // cell is the distance of a point sitting on a surface.
+    // The field measures the clearance to the nearest solid surface, so zero
+    // means the point sits on a surface.
     float d = texture(uDist, clamp(g / vec3(GRID), 0.0, 1.0)).r;
-    ao = clamp((d - 0.5) * 0.2 + 0.6, 0.25, 1.0);
+    ao = clamp(d * 0.2 + 0.5, 0.25, 1.0);
   }
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5 * ao;
 
@@ -416,7 +415,7 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk) {
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5;
   vec3 c = albedo * bounce * 0.6;
   float ndl = max(dot(n, uLightDir), 0.0);
-  float vis = ndl > 0.0 ? softShadow(p, n, uLightDir, sunSoftness(), 200.0) : 0.0;
+  float vis = ndl > 0.0 ? softShadow(p, n, uLightDir, sunSoftness(), 80.0) : 0.0;
   if (vis > 0.0) {
     c += albedo * uLightColor * (ndl / PI) * vis * waterAttenuation(p, uLightDir);
   }
@@ -439,7 +438,7 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
     vec3 hv = normalize(uLightDir - rd);
     float glint = pow(max(dot(n, hv), 0.0), 90.0);
     if (glint > 1e-4) {
-      float vis = softShadow(p, n, uLightDir, sunSoftness(), 200.0);
+      float vis = softShadow(p, n, uLightDir, sunSoftness(), 80.0);
       col += uLightColor * glint * vis;
     }
   }
