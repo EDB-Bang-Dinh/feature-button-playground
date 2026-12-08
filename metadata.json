@@ -1,0 +1,5 @@
+{
+  "name": "Voxel Feature Button Playground & Path Tracer",
+  "description": "Interactive voxel game with real-time ray tracing and feature button playground.",
+  "capabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

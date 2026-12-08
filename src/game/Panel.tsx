@@ -94,8 +94,8 @@ export function Panel() {
               </p>
               {s.pathTracing && (
                 <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-                  Ray tracing tất định: không có bước tích lũy mẫu, mỗi khung hình là ảnh
-                  hoàn chỉnh. Các mục không tương thích sẽ bị khóa.
+                  Ray tracing tất định: không có bước tích lũy mẫu, mỗi khung hình là ảnh hoàn
+                  chỉnh. Các mục không tương thích sẽ bị khóa.
                 </p>
               )}
             </div>

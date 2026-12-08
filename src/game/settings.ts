@@ -123,7 +123,7 @@ export const DEFAULTS: Settings = {
   pathTracing: true,
   ptResolutionScale: 1,
   ptMaxBounces: 6,
-  ptDenoiser: true,
+  ptDenoiser: false,
   ptAdaptiveRes: true,
 };
 
@@ -441,7 +441,7 @@ export const GROUPS: { name: string; ctl: Ctl[] }[] = [
   {
     name: "Hậu kỳ",
     ctl: [
-      { k: "pathTracing", label: "Ray tracing thật", t: "bool" },
+      { k: "pathTracing", label: "Ray Tracing", t: "bool" },
       { k: "ptResolutionScale", label: "Độ phân giải PT", t: "num", min: 0.5, max: 1, step: 0.05 },
       { k: "ptMaxBounces", label: "Số tia gián tiếp", t: "num", min: 2, max: 12, step: 1 },
       { k: "ptDenoiser", label: "Bộ khử nhiễu", t: "bool" },

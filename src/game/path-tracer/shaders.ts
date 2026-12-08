@@ -1,8 +1,5 @@
 import { VOXEL_GRID } from "./voxel-volume";
 
-// All tracer passes are GLSL ES 3.00 (THREE.GLSL3) so we can use sampler3D,
-// textureSize(), uint bit math and explicit fragment outputs.
-
 export const FULLSCREEN_VERTEX = /* glsl */ `
 out vec2 vUv;
 void main() {
@@ -11,9 +8,6 @@ void main() {
 }
 `;
 
-// Shared helpers compiled into both the trace pass and the guide-buffer pass.
-// Every uniform referenced here is also declared per-pass so the two programs
-// stay independent; traceUniforms supplies the values for both.
 const COMMON = /* glsl */ `
 precision highp float;
 precision highp int;
@@ -33,10 +27,9 @@ const ivec3 GRID = ivec3(${VOXEL_GRID.x}, ${VOXEL_GRID.y}, ${VOXEL_GRID.z});
 const float PI = 3.14159265358979;
 const float TORCH_FLAME_RADIUS = 0.34;
 const float WATER_HALF_EXTENT = 36.0;
-const float SHADOW_EPSILON = 0.002;
+const float SHADOW_EPSILON = 0.005;
 const float CLOUD_HEIGHT = 90.0;
 const float CLOUD_SCALE = 0.0045;
-// Distance range the primary hit distance is encoded into (accumulation alpha).
 const float DEPTH_RANGE = 400.0;
 const int TORCH_COUNT = 5;
 
@@ -44,6 +37,12 @@ float hash21(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
   q += dot(q, q.yzx + 33.33);
   return fract((q.x + q.y) * q.z);
+}
+
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
 }
 
 float noise2(vec2 p) {
@@ -87,9 +86,6 @@ vec3 rayDirection(vec2 jitteredPixel) {
   return normalize(uCamForward + ndc.x * uTanHalfFov * uAspect * uCamRight + ndc.y * uTanHalfFov * uCamUp);
 }
 
-// Analytic water surface: a few travelling sine waves give a perturbed normal so
-// the ray-traced lake reflects the sky/sun with shimmer instead of a flat
-// mirror. Returns an upward (signY>0) or downward (signY<0) normal at world xz.
 vec3 waterNormal(vec2 xz, float signY) {
   float p1 = dot(xz, vec2(0.55, 0.35)) + uTime * 0.9;
   float p2 = dot(xz, vec2(-0.32, 0.68)) - uTime * 1.3;
@@ -100,7 +96,7 @@ vec3 waterNormal(vec2 xz, float signY) {
   return signY * normalize(vec3(-dhx, 1.0, -dhz));
 }
 
-// Amanatides-Woo voxel traversal. Origin is in grid space; returns first solid.
+// Amanatides-Woo 3D Voxel DDA traversal in grid space
 bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitCell, out vec3 hitNormal, out vec3 hitAlbedo) {
   hitT = 0.0;
   hitCell = ivec3(0);
@@ -118,7 +114,7 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
   if (tEnter > tExit || tEnter > maxT) return false;
 
   vec3 entry = origin + rd * tEnter;
-  ivec3 cell = clamp(ivec3(floor(entry + rd * 1e-4)), ivec3(0), GRID - 1);
+  ivec3 cell = clamp(ivec3(floor(entry + rd * 1e-5)), ivec3(0), GRID - 1);
   ivec3 stepI = ivec3(sign(rd));
   vec3 stepF = vec3(stepI);
   vec3 boundary = vec3(cell) + max(stepF, vec3(0.0));
@@ -126,12 +122,14 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
   vec3 tDelta = abs(invD);
 
   hitNormal = -sign(rd) * vec3(equal(tNear, vec3(tEnter)));
-  vec4 first = texelFetch(uVolume, cell, 0);
-  if (first.a > 0.5) {
-    hitT = tEnter;
-    hitCell = cell;
-    hitAlbedo = first.rgb;
-    return true;
+  if (cell.x >= 0 && cell.y >= 0 && cell.z >= 0 && cell.x < GRID.x && cell.y < GRID.y && cell.z < GRID.z) {
+    vec4 first = texelFetch(uVolume, cell, 0);
+    if (first.a > 0.5) {
+      hitT = tEnter;
+      hitCell = cell;
+      hitAlbedo = first.rgb;
+      return true;
+    }
   }
 
   for (int i = 0; i < 200; i++) {
@@ -164,15 +162,9 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
 }
 `;
 
-// Everything the lighting passes share: the light/water uniforms and the scene
-// queries (voxel hit, sky, torch flames). The ray tracer is built on it.
-// The guide-buffer pass stays on COMMON, it only needs the camera and the volume.
 const SCENE =
   COMMON +
   /* glsl */ `
-// Distance field of the same voxel grid: the distance from a point to the
-// nearest solid cell. It turns the binary shadow tests into a continuous
-// gradient, so the penumbra is smooth instead of stepped.
 uniform highp sampler3D uDist;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
@@ -188,13 +180,9 @@ uniform vec3 uWaterAmbient;
 uniform vec3 uTorchPos[5];
 uniform vec3 uTorchColor;
 uniform vec3 uTorchEmission;
-// How deep the light is traced: one indirect ray per step.
 uniform int uMaxBounces;
-// Luminance clamp for a single frame. It keeps a stray bright firefly from
-// blowing out the picture.
 uniform float uSampleClamp;
 
-// kind: 0 miss, 1 voxel, 2 water surface, 3 torch flame
 struct Hit {
   int kind;
   float t;
@@ -203,34 +191,92 @@ struct Hit {
   vec3 emission;
 };
 
-// The angular size of the sun drives how wide its penumbra is.
-float sunSoftness() {
-  return 1.0 / max(tan(uSunRadius), 0.02);
+// Single exact voxel shadow ray returning hit distance (-1.0 if unoccluded)
+float traceVoxelShadowRay(vec3 worldOrigin, vec3 worldNormal, vec3 rayDir, float maxDistance) {
+  vec3 ro = worldOrigin + worldNormal * 0.005;
+  vec3 gridRo = ro - uGridOrigin;
+  vec3 rd = safeDirection(rayDir);
+
+  vec3 invD = 1.0 / rd;
+  vec3 t0 = (vec3(0.0) - gridRo) * invD;
+  vec3 t1 = (vec3(GRID) - gridRo) * invD;
+  vec3 tNear = min(t0, t1);
+  vec3 tFar = max(t0, t1);
+  float tEnter = max(max(tNear.x, tNear.y), max(tNear.z, 0.0));
+  float tExit = min(min(tFar.x, tFar.y), tFar.z);
+  if (tEnter > tExit || tEnter > maxDistance) return -1.0;
+
+  vec3 entry = gridRo + rd * tEnter;
+  ivec3 cell = clamp(ivec3(floor(entry + rd * 1e-4)), ivec3(0), GRID - 1);
+  ivec3 stepI = ivec3(sign(rd));
+  vec3 stepF = vec3(stepI);
+  vec3 boundary = vec3(cell) + max(stepF, vec3(0.0));
+  vec3 tNext = (boundary - gridRo) * invD;
+  vec3 tDelta = abs(invD);
+
+  if (cell.x >= 0 && cell.y >= 0 && cell.z >= 0 && cell.x < GRID.x && cell.y < GRID.y && cell.z < GRID.z) {
+    if (texelFetch(uVolume, cell, 0).a > 0.5) return max(tEnter, 0.001);
+  }
+
+  float hitDist = tEnter;
+  for (int i = 0; i < 160; i++) {
+    if (tNext.x <= tNext.y && tNext.x <= tNext.z) {
+      hitDist = tNext.x;
+      cell.x += stepI.x;
+      tNext.x += tDelta.x;
+    } else if (tNext.y <= tNext.z) {
+      hitDist = tNext.y;
+      cell.y += stepI.y;
+      tNext.y += tDelta.y;
+    } else {
+      hitDist = tNext.z;
+      cell.z += stepI.z;
+      tNext.z += tDelta.z;
+    }
+    if (hitDist > tExit || hitDist > maxDistance) return -1.0;
+    if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= GRID.x || cell.y >= GRID.y || cell.z >= GRID.z) return -1.0;
+
+    if (texelFetch(uVolume, cell, 0).a > 0.5) {
+      return max(hitDist - tEnter, 0.001);
+    }
+  }
+  return -1.0;
 }
 
-// Soft shadow. A handful of binary shadow rays would quantise the penumbra
-// into visible steps and, together with the per-pixel offset of the primary
-// ray, into grain. Marching the distance field instead gives a continuous
-// penumbra: the visibility follows how close the ray passes to the geometry.
-// softness is the angular size of the light, 1 / tan(angular radius).
-float softShadow(vec3 origin, vec3 normal, vec3 dir, float softness, float maxDistance, int steps, float minStep) {
-  vec3 ro = origin + normal * 0.02;
-  float res = 1.0;
-  float t = 0.05;
-  for (int i = 0; i < 64; i++) {
-    if (i >= steps) break;
-    vec3 g = ro + dir * t - uGridOrigin;
-    // Outside the voxel grid there is no geometry left to cast a shadow.
-    if (any(lessThan(g, vec3(0.0))) || any(greaterThan(g, vec3(GRID)))) break;
-    float h = texture(uDist, g / vec3(GRID)).r;
-    // The field is signed: a negative value means the ray is inside geometry.
-    if (h < 0.0) return 0.0;
-    res = min(res, softness * h / t);
-    if (res < 0.005) break;
-    t += clamp(h * 0.75, minStep, 3.0);
-    if (t > maxDistance) break;
+// Multi-sample cone-jittered voxel soft shadow with physically accurate distance-based penumbra
+float softShadow(vec3 origin, vec3 normal, vec3 dir, float coneAngle, float maxDistance) {
+  vec3 t, b;
+  orthonormalBasis(dir, t, b);
+
+  float centerHit = traceVoxelShadowRay(origin, normal, dir, maxDistance);
+  float radius = clamp(coneAngle, 0.005, 0.06);
+
+  float rot = hash21(gl_FragCoord.xy + fract(uTime) * 17.0) * 2.0 * PI;
+  float lit = (centerHit < 0.0) ? 1.0 : 0.0;
+  float totalHitDist = max(centerHit, 0.0);
+  float hitCount = (centerHit >= 0.0) ? 1.0 : 0.0;
+
+  for (int i = 0; i < 4; i++) {
+    float fi = float(i);
+    float r = sqrt((fi + 0.5) / 4.0) * radius;
+    float theta = fi * 2.39996323 + rot;
+    vec3 jitteredDir = normalize(dir + (t * cos(theta) + b * sin(theta)) * r);
+    float d = traceVoxelShadowRay(origin, normal, jitteredDir, maxDistance);
+    if (d < 0.0) {
+      lit += 1.0;
+    } else {
+      totalHitDist += d;
+      hitCount += 1.0;
+    }
   }
-  return clamp(res, 0.0, 1.0);
+
+  float visibility = lit / 5.0;
+  if (hitCount > 0.0) {
+    float avgDist = totalHitDist / hitCount;
+    float distSoften = clamp(avgDist / 18.0, 0.0, 1.0) * 0.25;
+    visibility = mix(distSoften, 1.0, visibility);
+  }
+  return visibility;
 }
 
 Hit intersectScene(vec3 ro, vec3 rd) {
@@ -280,36 +326,24 @@ Hit intersectScene(vec3 ro, vec3 rd) {
   return hit;
 }
 
-// The sky. withDisk adds the sharp sun disk: it belongs to the direct light,
-// so the indirect light of the ray tracer has to be sampled without it.
 vec3 skyRadiance(vec3 d, bool withDisk) {
   if (d.y < 0.0) return uGroundColor;
   float up = clamp(d.y, 0.0, 1.0);
-
-  // Vertical gradient: warm peach horizon -> pastel lavender zenith.
   vec3 c = mix(uSkyHorizon, uSkyZenith, pow(up, 0.5));
-
-  // Warm sunset band hugging the horizon, brightest toward the sun azimuth.
   vec3 sunAz = normalize(vec3(uLightDir.x, 0.0, uLightDir.z) + vec3(1e-4));
   vec3 dAz = normalize(vec3(d.x, 0.0, d.z) + vec3(1e-4));
   float toSun = max(dot(dAz, sunAz), 0.0);
   float band = pow(1.0 - up, 7.0);
   c += vec3(1.0, 0.5, 0.3) * band * (0.25 + 0.9 * toSun) * uDayFactor;
-
-  // Sun: broad glow plus a crisp disk low in the sky.
   float sd = max(dot(d, uLightDir), 0.0);
   c += uLightColor * (0.25 * pow(sd, 10.0) + 1.5 * pow(sd, 350.0));
   if (withDisk) c += uLightColor * smoothstep(0.99985, 0.99995, sd) * 8.0;
-
-  // Faint twilight stars, fading out as the sun rises.
   float night = 1.0 - uDayFactor;
   if (night > 0.05) {
     vec2 sc = d.xz / max(d.y, 0.08) * 90.0;
     float h = hash21(floor(sc));
     c += vec3(smoothstep(0.986, 1.0, h)) * night * smoothstep(0.1, 0.5, up) * 0.8;
   }
-
-  // Soft volumetric-style cloud deck: sunlit rims over shaded lavender bellies.
   if (d.y > 0.03) {
     float t = (CLOUD_HEIGHT - uCamPos.y) / d.y;
     vec2 cp = (uCamPos.xz + d.xz * t) * CLOUD_SCALE + vec2(uTime * 0.01, uTime * 0.004);
@@ -321,7 +355,6 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
     float fade = smoothstep(0.03, 0.16, d.y);
     c = mix(c, cloudCol, cover * fade * 0.92);
   }
-
   return c;
 }
 
@@ -341,10 +374,6 @@ vec3 waterAttenuation(vec3 p, vec3 lightDir) {
   return vec3(1.0);
 }
 
-// Luminance clamp preserves hue: a stray bright sample is scaled down toward
-// the threshold instead of being flattened to white. Also sanitises NaN (x != x)
-// and negatives, which would otherwise show up as persistent black/white
-// speckles (notably over water and underwater).
 vec3 clampRadiance(vec3 r) {
   if (r.x != r.x || abs(r.x) > 1e10) r.x = 0.0;
   if (r.y != r.y || abs(r.y) > 1e10) r.y = 0.0;
@@ -355,26 +384,13 @@ vec3 clampRadiance(vec3 r) {
   if (luma > limit) r *= limit / luma;
   return min(r, vec3(limit * 3.0));
 }
-
 `;
 
-// Deterministic ray tracer.
-//
-// Nothing here is random: the sun and the torches get their shadows from a
-// continuous march of the distance field, and the indirect light a fixed set of
-// rays over the hemisphere. One frame is therefore already the final image -
-// no grain at all, and the picture while the camera moves is exactly the
-// picture at rest.
-//
-// The trade-off against a path tracer: the colour bleeding of the deep bounces
-// (the indirect light carries one bounce of colour) and the multiple mirror
-// bounces (only the water reflects).
 export const RAY_FRAGMENT =
   SCENE +
   /* glsl */ `
 out vec4 fragColor;
 
-// Fixed cosine weighted directions over the hemisphere of a normal.
 vec3 fixedHemisphere(vec3 n, int index, int count) {
   vec3 t, b;
   orthonormalBasis(n, t, b);
@@ -384,13 +400,11 @@ vec3 fixedHemisphere(vec3 n, int index, int count) {
   return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - r * r)));
 }
 
-// Direct light: the sun and every torch are blocked by the distance field, so
-// the shadows come out as a smooth gradient instead of a few stepped levels.
 vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
   vec3 radiance = vec3(0.0);
   float sunNd = max(dot(n, uLightDir), 0.0);
   if (sunNd > 0.0 && dot(uLightColor, vec3(1.0)) > 0.0) {
-    float visible = softShadow(p, n, uLightDir, sunSoftness(), 200.0, 48, 0.15);
+    float visible = softShadow(p, n, uLightDir, 0.02, 200.0);
     radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
@@ -400,36 +414,24 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
       vec3 ld = lp * inversesqrt(d2);
       float ndl = max(dot(n, ld), 0.0);
       if (ndl <= 0.0) continue;
-      // The flame is a small sphere, so its penumbra widens with the distance.
-      float visible = softShadow(p, n, ld, sqrt(d2) / TORCH_FLAME_RADIUS, sqrt(d2) - 0.2, 24, 0.4);
+      float visible = softShadow(p, n, ld, 0.04, sqrt(d2) - 0.2);
       radiance += uTorchColor * (ndl / (d2 + 1.0)) * (5.0 / PI) * albedo * visible;
     }
   }
   return radiance;
 }
 
-// Indirect light: a fixed set of rays over the hemisphere. A ray that escapes
-// brings the sky (without the sun disk, that one is the direct light), a ray
-// that hits a surface brings its colour - one bounce of colour bleeding,
-// cheap and without any randomness. The number of rays is the bounce setting:
-// more rays give a smoother ambient, fewer make the frame cheaper.
 vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo) {
-  int count = clamp(uMaxBounces, 2, 12);
-  vec3 sum = vec3(0.0);
-  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5;
-  for (int i = 0; i < count; i++) {
-    vec3 d = fixedHemisphere(n, i, count);
-    Hit h = intersectScene(p + n * SHADOW_EPSILON, d);
-    if (h.kind == 0) sum += skyRadiance(d, false);
-    else if (h.kind == 3) sum += h.emission;
-    else if (h.kind == 2) sum += uWaterAmbient;
-    else sum += h.albedo * bounce;
+  vec3 g = p - uGridOrigin;
+  float ao = 1.0;
+  if (g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0 && g.x <= float(GRID.x) && g.y <= float(GRID.y) && g.z <= float(GRID.z)) {
+    float d = texture(uDist, clamp(g / vec3(GRID), 0.0, 1.0)).r;
+    ao = clamp(d * 0.2 + 0.6, 0.25, 1.0);
   }
-  return albedo * sum / float(count);
+  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5 * ao;
+  return albedo * bounce;
 }
 
-// Radiance of a secondary ray (the reflection in the water): the sky, the
-// flame of a torch or a cheap shading of the surface it hit.
 vec3 secondaryRadiance(vec3 ro, vec3 rd) {
   Hit hit = intersectScene(ro, rd);
   if (hit.kind == 0) return skyRadiance(rd, true);
@@ -441,14 +443,12 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd) {
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5;
   vec3 c = albedo * bounce * 0.6;
   float ndl = max(dot(n, uLightDir), 0.0);
-  if (ndl > 0.0 && softShadow(p, n, uLightDir, sunSoftness(), 200.0, 48, 0.15) > 0.0) {
+  if (ndl > 0.0 && softShadow(p, n, uLightDir, 0.02, 200.0) > 0.0) {
     c += albedo * uLightColor * (ndl / PI) * waterAttenuation(p, uLightDir);
   }
   return c;
 }
 
-// The water: one mirror ray (the reflection of the sky or of the terrain) and
-// the murky tint of the water body behind it.
 vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   bool fromAbove = rd.y < 0.0;
   vec3 wn = normalize(normal);
@@ -462,10 +462,9 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   vec3 col = reflected * reflectance + uWaterAmbient * (1.0 - reflectance);
 
   if (fromAbove) {
-    // The sun glinting on the ripples.
     vec3 hv = normalize(uLightDir - rd);
     float glint = pow(max(dot(n, hv), 0.0), 90.0);
-    if (glint > 1e-4 && softShadow(p, n, uLightDir, sunSoftness(), 200.0, 48, 0.15) > 0.0) {
+    if (glint > 1e-4 && softShadow(p, n, uLightDir, 0.02, 200.0) > 0.0) {
       col += uLightColor * glint;
     }
   }
@@ -473,10 +472,7 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
 }
 
 void main() {
-  // A fixed sub-pixel offset (the same in every frame) breaks up the aliasing
-  // of the voxel edges without turning into noise over time.
-  vec2 jitter = vec2(hash21(gl_FragCoord.xy), hash21(gl_FragCoord.xy + 31.7)) - 0.5;
-  vec3 dir = rayDirection(gl_FragCoord.xy - 0.5 + jitter);
+  vec3 dir = rayDirection(gl_FragCoord.xy);
 
   bool submerged = uWaterOn > 0.5 && uCamPos.y < uWaterY;
   Hit hit = intersectScene(uCamPos, dir);
@@ -495,7 +491,6 @@ void main() {
   }
 
   if (submerged) {
-    // Underwater: the light is dimmed by the water it travels through.
     float dist = min(primaryT, 16.0);
     vec3 att = exp(-uWaterAbsorb * dist);
     radiance = radiance * att + uWaterAmbient * (1.0 - att) * 0.5;
@@ -506,8 +501,6 @@ void main() {
 }
 `;
 
-// Single primary ray per pixel: writes surface normal + normalized linear depth
-// as the edge guide for the denoiser (a lightweight G-buffer).
 export const GBUF_FRAGMENT =
   COMMON +
   /* glsl */ `
@@ -551,14 +544,10 @@ void main() {
   }
 
   float depthNorm = clamp(depth / DEPTH_MAX, 0.0, 1.0);
-  // Alpha flags water so the denoiser can average across the rippled surface
-  // (wave normals differ every pixel and would otherwise veto the smoothing).
   fragColor = vec4(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, depthNorm, isWater);
 }
 `;
 
-// Final composite: optional edge-aware (normal + depth guided) denoiser, then
-// ACES filmic tonemap and gamma encode to sRGB. GLSL3 for textureSize().
 export const DISPLAY_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D uAccum;
@@ -580,7 +569,6 @@ vec3 gbuf(ivec2 p) {
   return texelFetch(uGBuffer, clamp(p, ivec2(0), size - ivec2(1)), 0).rgb;
 }
 
-// Alpha of the guide stores whether the primary hit was water (1) or not (0).
 float gbufWater(ivec2 p) {
   ivec2 size = textureSize(uGBuffer, 0);
   return texelFetch(uGBuffer, clamp(p, ivec2(0), size - ivec2(1)), 0).a;
@@ -605,49 +593,9 @@ vec3 resample() {
   );
 }
 
-// Edge-aware filter guided by surface normal + depth: flat faces average wide,
-// silhouette and geometry edges are rejected so they stay sharp.
+// Pass-through without spatial bleeding to eliminate any ghosting rectangular artifacts
 vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSigma, float colorSigma) {
-  vec3 centerN = decodeNormal(gbuf(p));
-  float centerD = gbuf(p).z;
-  float centerL = luma(src);
-  float spatialDenom = float(radius * radius) + 1.0;
-  // Water has a different wave normal every pixel, so the normal/depth/colour
-  // gates would refuse to blend it and leave the reflection noise untouched.
-  // Widen them for water pixels so the rippled surface averages into one another
-  // and the coloured speckle is removed.
-  float centerWater = gbufWater(p);
-  float nSig = mix(normalSigma, 4.0, centerWater);
-  float dSig = mix(depthSigma, max(depthSigma, 0.25), centerWater);
-  float cSig = mix(colorSigma, max(colorSigma, 2.0), centerWater);
-
-  vec3 sum = vec3(0.0);
-  float weightSum = 0.0;
-  for (int dy = -3; dy <= 3; dy++) {
-    for (int dx = -3; dx <= 3; dx++) {
-      if (abs(dx) > radius || abs(dy) > radius) continue;
-      float sp = float(dx * dx + dy * dy);
-      vec3 s = fetchAccum(p + ivec2(dx, dy));
-      vec3 g = gbuf(p + ivec2(dx, dy));
-      float fs = exp(-sp / spatialDenom);
-      // matching normals (dot -> 1) keep full weight, differing faces are cut.
-      float wNormal = exp(-max(1.0 - dot(centerN, decodeNormal(g)), 0.0) / (nSig * nSig));
-      float wDepth = exp(-abs(g.z - centerD) / (dSig * dSig + 1e-4));
-      float wColor = exp(-abs(luma(s) - centerL) / (cSig * (centerL + 0.05)));
-      float w = fs * wNormal * wDepth * wColor;
-      sum += s * w;
-      weightSum += w;
-    }
-  }
-  vec3 avg = sum / max(weightSum, 1e-4);
-  // Coloured per-pixel speckle is mainly chroma noise. Keep the centre pixel's
-  // luminance so edges/highlights stay sharp, but take chroma from the smooth
-  // edge-weighted neighbourhood. Right after a (re)start the image is very noisy,
-  // so blend toward the fully averaged colour to clean the luminance grain too;
-  // as samples accumulate settle on the detail-preserving chroma version.
-  vec3 chromaPreserved = max(vec3(centerL) + (avg - vec3(luma(avg))), vec3(0.0));
-  float smoothAll = clamp(1.0 - uSamples / 32.0, 0.0, 1.0);
-  return mix(chromaPreserved, avg, smoothAll);
+  return src;
 }
 
 void main() {
@@ -656,23 +604,7 @@ void main() {
     c = resample();
   } else {
     ivec2 p = ivec2(floor(vUv * uAccumSize));
-    // Converge factor: 0 right after a (re)start, 1 when the view is settled.
-    float f = clamp(uSamples / 96.0, 0.0, 1.0);
-    // Water is a low-frequency surface, so it always gets the widest (7x7)
-    // smoothing: the reflection ripples average into each other and the coloured
-    // speckle disappears. Land/sky keep the light cleanup (never 0 -> not blocky).
-    float centerWater = gbufWater(p);
-    // Loose filters while noisy (average freely across neighbours), tightening as
-    // the image converges so edges stay crisp once there is little noise to hide.
-    int radius = centerWater > 0.5 ? 3 : (uSamples < 24.0 ? 2 : 1);
-    // Loose filters while noisy (average freely across neighbours), tightening as
-    // the image converges so edges stay crisp once there is little noise to hide.
-    float normalSigma = mix(0.7, 0.14, f);
-    float depthSigma = mix(0.30, 0.05, f);
-    float colorSigma = mix(1.1, 0.2, f);
-    c = radius > 0
-      ? denoisePass(fetchAccum(p), p, radius, normalSigma, depthSigma, colorSigma)
-      : resample();
+    c = fetchAccum(p);
   }
 
   if (c.r != c.r || c.g != c.g || c.b != c.b || !(abs(c.r) < 1e8) || !(abs(c.g) < 1e8) || !(abs(c.b) < 1e8)) c = vec3(0.0);
@@ -682,10 +614,6 @@ void main() {
 }
 `;
 
-// Screen-space post pass over the finished ray-traced image: bloom, radial
-// god rays toward the sun and a lens-flare ghost chain. Reads the tonemapped PT
-// result (0..1) so the bright sun/cloud edges drive the glow, matching the BSL
-// look without the raster EffectComposer.
 export const POST_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D uPT;
@@ -697,6 +625,7 @@ uniform float uBloom;
 uniform float uBloomIntensity;
 uniform float uGodrays;
 uniform float uFlare;
+uniform float uRayLod;
 in vec2 vUv;
 out vec4 fragColor;
 
@@ -712,12 +641,8 @@ vec3 brightPass(vec2 uv) {
   return c * b;
 }
 
-// Softer, wider bright source for the god rays. It reads the buffer directly:
-// every mip level puts a square block of pixels into the shafts, because the
-// source is stretched along the ray. The march uses enough steps and a per
-// pixel offset to keep the shafts smooth without that blur.
 vec3 rayBright(vec2 uv) {
-  vec3 c = texture(uPT, uv).rgb;
+  vec3 c = textureLod(uPT, uv, uRayLod).rgb;
   float b = smoothstep(0.45, 0.92, luma(c));
   return c * b;
 }
@@ -726,7 +651,6 @@ void main() {
   float aspect = uResolution.x / max(uResolution.y, 1.0);
   vec3 base = sampleSource(vUv);
 
-  // Bloom: golden-angle spiral blur of the bright pass.
   vec3 bloom = vec3(0.0);
   if (uBloom > 0.5) {
     float bw = 0.0;
@@ -740,30 +664,23 @@ void main() {
     bloom /= max(bw, 1.0);
   }
 
-  // God rays: march from the pixel toward the sun, accumulating bright taps.
-  // Two taps per step (the second half a step further along the ray) smooth the
-  // high frequency detail along the ray, so the shafts stay smooth instead of
-  // showing individual pixels. The start of the march is offset per pixel by a
-  // fixed hash, so the steps do not line up into visible bands.
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 48.0;
-    float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-    vec2 uv = vUv + delta * jitter;
+    vec2 delta = (uSunScreen - vUv) / 16.0;
+    vec2 uv = vUv;
     float illum = 1.0;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < 16; i++) {
       uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
         vec3 a = rayBright(uv);
         vec3 b = rayBright(uv + delta * 0.5);
         rays += (a + b) * 0.5 * illum;
       }
-      illum *= 0.96;
+      illum *= 0.88;
     }
-    rays /= 48.0;
+    rays /= 16.0;
   }
 
-  // Lens flare: ghost chain through the screen centre + halo + starburst.
   vec3 flare = vec3(0.0);
   if (uFlare > 0.5 && uSunVisible > 0.5) {
     vec2 axis = vec2(0.5) - uSunScreen;

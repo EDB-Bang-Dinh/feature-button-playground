@@ -3,7 +3,12 @@ import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { useGame, type Settings } from "../settings";
 import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
-import { buildVoxelDistanceField, buildVoxelVolume, VOXEL_GRID, VOXEL_GRID_ORIGIN } from "./voxel-volume";
+import {
+  buildVoxelDistanceField,
+  buildVoxelVolume,
+  VOXEL_GRID,
+  VOXEL_GRID_ORIGIN,
+} from "./voxel-volume";
 import {
   DISPLAY_FRAGMENT,
   FULLSCREEN_VERTEX,
@@ -181,6 +186,7 @@ class VoxelRayTracer {
     uBloomIntensity: { value: 0.4 },
     uGodrays: { value: 1 },
     uFlare: { value: 1 },
+    uRayLod: { value: 0 },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -226,11 +232,7 @@ class VoxelRayTracer {
     this.postScene = createQuadScene(this.quad, this.post);
   }
 
-  render(
-    gl: THREE.WebGLRenderer,
-    camera: THREE.PerspectiveCamera,
-    settings: Settings,
-  ): "active" {
+  render(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, settings: Settings): "active" {
     const cssWidth = gl.domElement.width;
     const cssHeight = gl.domElement.height;
 
@@ -396,7 +398,7 @@ class VoxelRayTracer {
     gl.setRenderTarget(this.sceneTarget);
     gl.render(this.displayScene, this.quadCamera);
 
-    this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight);
+    this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight, 2.0);
 
     gl.setRenderTarget(null);
     gl.render(this.postScene, this.quadCamera);
@@ -410,6 +412,7 @@ class VoxelRayTracer {
     source: THREE.Texture,
     cssWidth: number,
     cssHeight: number,
+    rayLod: number,
   ) {
     const sunDir = sunDirection(s.time);
     this.sunWorld.copy(camera.position).addScaledVector(sunDir, 500);
@@ -428,6 +431,7 @@ class VoxelRayTracer {
     pu.uBloomIntensity.value = s.bloomIntensity;
     pu.uGodrays.value = s.godrays ? 1 : 0;
     pu.uFlare.value = s.godrays ? 1 : 0;
+    pu.uRayLod.value = rayLod;
   }
 }
 

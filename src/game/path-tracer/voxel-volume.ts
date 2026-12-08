@@ -9,9 +9,9 @@ const MAX_FIELD_DISTANCE = 24;
 
 // Each voxel is a unit cube centered on its integer world coordinate, so the grid's minimum corner sits half a unit below.
 export const VOXEL_GRID_ORIGIN = new THREE.Vector3(
-  -INDEX_OFFSET.x - 0.5,
-  -INDEX_OFFSET.y - 0.5,
-  -INDEX_OFFSET.z - 0.5,
+  -INDEX_OFFSET.x,
+  -INDEX_OFFSET.y,
+  -INDEX_OFFSET.z,
 );
 
 const TRUNK_COLOR = new THREE.Color("#5b3d22");
@@ -48,12 +48,10 @@ export function buildVoxelVolume(scene: VoxelScene): Uint8Array {
   return data;
 }
 
-// Signed distance field of the voxel grid: distance (in world units) from each
-// cell to the nearest solid surface, negative inside solid cells (their centre
-// is half a unit in). The sign makes the interpolation cross zero exactly at
-// the voxel faces, so the shadow march reads the true sub-voxel distance near a
-// surface instead of a 0.5 floor; without it the sun's penumbra collapses into
-// hard, grid-aligned edges and light leaks along every silhouette.
+// Distance field of the voxel grid: the distance (in world units) from every
+// empty cell to the nearest solid cell. The soft shadow marches this field, so
+// the penumbra of the sun is a smooth gradient instead of the steps a few
+// shadow rays would give.
 export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
   // RGBA half floats: the distance in the red channel, the rest is padding.
   const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
@@ -73,66 +71,62 @@ export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
   for (const [x = 0, y = 0, z = 0] of scene.trunks) mark(x, y, z);
   for (const [x = 0, y = 0, z = 0] of scene.leaves) mark(x, y, z);
 
-  // Exact Euclidean distance transform (Felzenszwalb & Huttenlocher): three
-  // separable passes over the squared distances. The chamfer approximation
-  // this replaces has diagonal facets in its level sets, which showed up as
-  // wedge-shaped steps inside every penumbra.
-  const line = new Float32Array(Math.max(GX, GY, GZ));
-  const lineOut = new Float32Array(Math.max(GX, GY, GZ));
-  const sites = new Int32Array(Math.max(GX, GY, GZ));
-  const edges = new Float32Array(Math.max(GX, GY, GZ) + 1);
-  const edt1d = (len: number) => {
-    let k = 0;
-    sites[0] = 0;
-    edges[0] = -Infinity;
-    edges[1] = Infinity;
-    for (let q = 1; q < len; q++) {
-      let s = (line[q]! + q * q - (line[sites[k]!]! + sites[k]! * sites[k]!)) / (2 * q - 2 * sites[k]!);
-      while (s <= edges[k]!) {
-        k--;
-        s = (line[q]! + q * q - (line[sites[k]!]! + sites[k]! * sites[k]!)) / (2 * q - 2 * sites[k]!);
-      }
-      k++;
-      sites[k] = q;
-      edges[k] = s;
-      edges[k + 1] = Infinity;
-    }
-    k = 0;
-    for (let q = 0; q < len; q++) {
-      while (edges[k + 1]! < q) k++;
-      lineOut[q] = (q - sites[k]!) * (q - sites[k]!) + line[sites[k]!]!;
-    }
-  };
+  // Two-pass chamfer transform (3D, 1 / sqrt(2) / sqrt(3) weights).
+  const diag = Math.SQRT2;
+  const tri = Math.sqrt(3);
+  const forward = [
+    [-1, 0, 0, 1],
+    [0, -1, 0, 1],
+    [0, 0, -1, 1],
+    [-1, -1, 0, diag],
+    [-1, 0, -1, diag],
+    [0, -1, -1, diag],
+    [-1, -1, -1, tri],
+  ];
   for (let z = 0; z < GZ; z++) {
     for (let y = 0; y < GY; y++) {
-      const base = index(0, y, z);
-      for (let x = 0; x < GX; x++) line[x] = dist[base + x]!;
-      edt1d(GX);
-      for (let x = 0; x < GX; x++) dist[base + x] = lineOut[x]!;
+      for (let x = 0; x < GX; x++) {
+        const i = index(x, y, z);
+        let d = dist[i]!;
+        if (d === 0) continue;
+        for (const [ox = 0, oy = 0, oz = 0, w = 1] of forward) {
+          const nx = x + ox,
+            ny = y + oy,
+            nz = z + oz;
+          if (nx < 0 || ny < 0 || nz < 0 || nx >= GX || ny >= GY || nz >= GZ) continue;
+          const nd = dist[index(nx, ny, nz)]! + w;
+          if (nd < d) d = nd;
+        }
+        dist[i] = d;
+      }
     }
   }
-  for (let z = 0; z < GZ; z++) {
-    for (let x = 0; x < GX; x++) {
-      for (let y = 0; y < GY; y++) line[y] = dist[index(x, y, z)]!;
-      edt1d(GY);
-      for (let y = 0; y < GY; y++) dist[index(x, y, z)] = lineOut[y]!;
-    }
-  }
-  for (let y = 0; y < GY; y++) {
-    for (let x = 0; x < GX; x++) {
-      for (let z = 0; z < GZ; z++) line[z] = dist[index(x, y, z)]!;
-      edt1d(GZ);
-      for (let z = 0; z < GZ; z++) dist[index(x, y, z)] = lineOut[z]!;
+  for (let z = GZ - 1; z >= 0; z--) {
+    for (let y = GY - 1; y >= 0; y--) {
+      for (let x = GX - 1; x >= 0; x--) {
+        const i = index(x, y, z);
+        let d = dist[i]!;
+        if (d === 0) continue;
+        for (const [ox = 0, oy = 0, oz = 0, w = 1] of forward) {
+          const nx = x - ox,
+            ny = y - oy,
+            nz = z - oz;
+          if (nx < 0 || ny < 0 || nz < 0 || nx >= GX || ny >= GY || nz >= GZ) continue;
+          const nd = dist[index(nx, ny, nz)]! + w;
+          if (nd < d) d = nd;
+        }
+        dist[i] = d;
+      }
     }
   }
 
-  // Distance to the surface of the solid cell (its centre is half a unit in),
-  // kept signed so the linear texture filter interpolates the true distance at
-  // the faces. Capped so it never overflows the half float range. The distance
-  // goes into the red channel of an RGBA texture, the rest is padding.
+  // Distance to the surface of the solid cell (its centre is half a unit away),
+  // stored as half floats so the texture can be filtered linearly. The value is
+  // capped so it never overflows the half float range. The distance goes into
+  // the red channel of an RGBA texture, the rest is padding.
   const out = new Uint16Array(cells * 4);
   for (let i = 0; i < cells; i++) {
-    const d = Math.min(Math.sqrt(dist[i]!) - 0.5, MAX_FIELD_DISTANCE);
+    const d = Math.min(Math.max(0, dist[i]! - 0.5), MAX_FIELD_DISTANCE);
     out[i * 4] = toHalf(d);
     out[i * 4 + 1] = 0;
     out[i * 4 + 2] = 0;

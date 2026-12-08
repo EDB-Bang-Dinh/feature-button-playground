@@ -193,7 +193,12 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
   return (
     <group>
       {terrainChunks.map(({ key, geometry }) => (
-        <mesh key={key} geometry={geometry} castShadow={enableShadows} receiveShadow={enableShadows}>
+        <mesh
+          key={key}
+          geometry={geometry}
+          castShadow={enableShadows}
+          receiveShadow={enableShadows}
+        >
           <meshStandardMaterial map={tex} roughness={0.94} vertexColors />
         </mesh>
       ))}
@@ -434,7 +439,7 @@ export function World() {
   // (the tracer owns the frame otherwise). In that phase the scene has to look
   // like the path-traced image: sky gradient, clouds, fog and a reflective,
   // transparent water surface.
-  const rasterLook = !s.pathTracing || s.pathTracingStatus !== "active";
+  const rasterLook = !s.pathTracing;
   const preview = s.pathTracing;
   const dim = s.weather === "storm" ? 0.2 : s.weather === "clear" ? 1 : 0.45;
 
