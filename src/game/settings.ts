@@ -331,6 +331,8 @@ function querySettings(): Partial<Settings> {
   if (pt === "1") out.pathTracing = true;
   const dpr = Number(params.get("dpr"));
   if (params.has("dpr") && Number.isFinite(dpr) && dpr > 0) out.dpr = dpr;
+  const time = Number(params.get("time"));
+  if (params.has("time") && Number.isFinite(time) && time >= 0 && time <= 24) out.time = time;
   return out;
 }
 
