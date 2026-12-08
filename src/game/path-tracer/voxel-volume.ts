@@ -9,9 +9,9 @@ const MAX_FIELD_DISTANCE = 24;
 
 // Each voxel is a unit cube centered on its integer world coordinate, so the grid's minimum corner sits half a unit below.
 export const VOXEL_GRID_ORIGIN = new THREE.Vector3(
-  -INDEX_OFFSET.x,
-  -INDEX_OFFSET.y,
-  -INDEX_OFFSET.z,
+  -INDEX_OFFSET.x - 0.5,
+  -INDEX_OFFSET.y - 0.5,
+  -INDEX_OFFSET.z - 0.5,
 );
 
 const TRUNK_COLOR = new THREE.Color("#5b3d22");
@@ -48,16 +48,45 @@ export function buildVoxelVolume(scene: VoxelScene): Uint8Array {
   return data;
 }
 
-// Distance field of the voxel grid: the distance (in world units) from every
-// empty cell to the nearest solid cell. The soft shadow marches this field, so
-// the penumbra of the sun is a smooth gradient instead of the steps a few
-// shadow rays would give.
+// Exact Euclidean distance transform (Felzenszwalb & Huttenlocher): three
+// separable 1D passes over squared distances. A chamfer approximation would
+// quantise the field and show up as facets in the shadow penumbra.
+const EMPTY_CELL = 1e6;
+
+function edt1d(f: Float32Array, n: number, d: Float32Array, v: Int32Array, z: Float32Array) {
+  let k = 0;
+  v[0] = 0;
+  z[0] = -Infinity;
+  z[1] = Infinity;
+  for (let q = 1; q < n; q++) {
+    let s = (f[q]! + q * q - (f[v[k]!]! + v[k]! * v[k]!)) / (2 * q - 2 * v[k]!);
+    while (s <= z[k]!) {
+      k--;
+      s = (f[q]! + q * q - (f[v[k]!]! + v[k]! * v[k]!)) / (2 * q - 2 * v[k]!);
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = Infinity;
+  }
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1]! < q) k++;
+    const p = v[k]!;
+    d[q] = (q - p) * (q - p) + f[p]!;
+  }
+}
+
+// Signed distance field of the voxel grid: the distance (in world units) from
+// every cell centre to the nearest solid surface, negative inside a solid.
+// The soft shadow marches this field, so the penumbra of the sun is a smooth
+// gradient instead of the steps a few shadow rays would give.
 export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
   // RGBA half floats: the distance in the red channel, the rest is padding.
   const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
   const cells = GX * GY * GZ;
   const dist = new Float32Array(cells);
-  dist.fill(1e6);
+  dist.fill(EMPTY_CELL);
 
   const index = (x: number, y: number, z: number) => (z * GY + y) * GX + x;
   const mark = (wx: number, wy: number, wz: number) => {
@@ -71,62 +100,45 @@ export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
   for (const [x = 0, y = 0, z = 0] of scene.trunks) mark(x, y, z);
   for (const [x = 0, y = 0, z = 0] of scene.leaves) mark(x, y, z);
 
-  // Two-pass chamfer transform (3D, 1 / sqrt(2) / sqrt(3) weights).
-  const diag = Math.SQRT2;
-  const tri = Math.sqrt(3);
-  const forward = [
-    [-1, 0, 0, 1],
-    [0, -1, 0, 1],
-    [0, 0, -1, 1],
-    [-1, -1, 0, diag],
-    [-1, 0, -1, diag],
-    [0, -1, -1, diag],
-    [-1, -1, -1, tri],
-  ];
+  const maxLen = Math.max(GX, GY, GZ);
+  const line = new Float32Array(maxLen);
+  const lineOut = new Float32Array(maxLen);
+  const v = new Int32Array(maxLen);
+  const zArr = new Float32Array(maxLen + 1);
+
+  // Pass along x.
   for (let z = 0; z < GZ; z++) {
     for (let y = 0; y < GY; y++) {
-      for (let x = 0; x < GX; x++) {
-        const i = index(x, y, z);
-        let d = dist[i]!;
-        if (d === 0) continue;
-        for (const [ox = 0, oy = 0, oz = 0, w = 1] of forward) {
-          const nx = x + ox,
-            ny = y + oy,
-            nz = z + oz;
-          if (nx < 0 || ny < 0 || nz < 0 || nx >= GX || ny >= GY || nz >= GZ) continue;
-          const nd = dist[index(nx, ny, nz)]! + w;
-          if (nd < d) d = nd;
-        }
-        dist[i] = d;
-      }
+      const base = index(0, y, z);
+      for (let x = 0; x < GX; x++) line[x] = dist[base + x]!;
+      edt1d(line, GX, lineOut, v, zArr);
+      for (let x = 0; x < GX; x++) dist[base + x] = lineOut[x]!;
     }
   }
-  for (let z = GZ - 1; z >= 0; z--) {
-    for (let y = GY - 1; y >= 0; y--) {
-      for (let x = GX - 1; x >= 0; x--) {
-        const i = index(x, y, z);
-        let d = dist[i]!;
-        if (d === 0) continue;
-        for (const [ox = 0, oy = 0, oz = 0, w = 1] of forward) {
-          const nx = x - ox,
-            ny = y - oy,
-            nz = z - oz;
-          if (nx < 0 || ny < 0 || nz < 0 || nx >= GX || ny >= GY || nz >= GZ) continue;
-          const nd = dist[index(nx, ny, nz)]! + w;
-          if (nd < d) d = nd;
-        }
-        dist[i] = d;
-      }
+  // Pass along y.
+  for (let z = 0; z < GZ; z++) {
+    for (let x = 0; x < GX; x++) {
+      for (let y = 0; y < GY; y++) line[y] = dist[index(x, y, z)]!;
+      edt1d(line, GY, lineOut, v, zArr);
+      for (let y = 0; y < GY; y++) dist[index(x, y, z)] = lineOut[y]!;
+    }
+  }
+  // Pass along z.
+  for (let y = 0; y < GY; y++) {
+    for (let x = 0; x < GX; x++) {
+      for (let z = 0; z < GZ; z++) line[z] = dist[index(x, y, z)]!;
+      edt1d(line, GZ, lineOut, v, zArr);
+      for (let z = 0; z < GZ; z++) dist[index(x, y, z)] = lineOut[z]!;
     }
   }
 
-  // Distance to the surface of the solid cell (its centre is half a unit away),
-  // stored as half floats so the texture can be filtered linearly. The value is
-  // capped so it never overflows the half float range. The distance goes into
-  // the red channel of an RGBA texture, the rest is padding.
+  // Signed distance to the surface of the solid cell (its centre is half a unit
+  // away), stored as half floats so the texture can be filtered linearly. The
+  // value is capped so it never overflows the half float range. The distance
+  // goes into the red channel of an RGBA texture, the rest is padding.
   const out = new Uint16Array(cells * 4);
   for (let i = 0; i < cells; i++) {
-    const d = Math.min(Math.max(0, dist[i]! - 0.5), MAX_FIELD_DISTANCE);
+    const d = Math.min(Math.sqrt(dist[i]!) - 0.5, MAX_FIELD_DISTANCE);
     out[i * 4] = toHalf(d);
     out[i * 4 + 1] = 0;
     out[i * 4 + 2] = 0;

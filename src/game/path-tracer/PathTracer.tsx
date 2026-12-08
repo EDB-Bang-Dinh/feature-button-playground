@@ -25,9 +25,6 @@ const SUN_ANGULAR_RADIUS = 0.02;
 // The water absorption coefficient is per world unit; at full strength a few units
 // of depth already cut the light to ~0, which made everything seen underwater black.
 const WATER_ABSORB_SCALE = 0.06;
-// The ray-traced frame is complete in every frame, so the denoiser always works
-// in its tight setting. This is the sample count it is told about.
-const SETTLED_SAMPLES = 256;
 const TORCH_COLOR = new THREE.Color(1, 0.45, 0.16);
 const TORCH_POSITIONS = TORCHES.map(
   ([x, z]) => new THREE.Vector3(x, Math.max(height(x, z), WATER) + 1 + TORCH_FLAME_LIFT, z),
@@ -163,7 +160,6 @@ class VoxelRayTracer {
     uGBuffer: { value: null as THREE.Texture | null },
     uAccumSize: { value: new THREE.Vector2(1, 1) },
     uExposure: { value: 1 },
-    uSamples: { value: SETTLED_SAMPLES },
     uDenoise: { value: 1 },
   };
 
@@ -186,7 +182,6 @@ class VoxelRayTracer {
     uBloomIntensity: { value: 0.4 },
     uGodrays: { value: 1 },
     uFlare: { value: 1 },
-    uRayLod: { value: 0 },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -385,7 +380,6 @@ class VoxelRayTracer {
     this.displayUniforms.uAccum.value = source.texture;
     this.displayUniforms.uGBuffer.value = this.gbuffer?.texture ?? null;
     this.displayUniforms.uAccumSize.value.set(source.width, source.height);
-    this.displayUniforms.uSamples.value = SETTLED_SAMPLES;
     this.displayUniforms.uExposure.value = s.exposure;
     this.displayUniforms.uDenoise.value = s.ptDenoiser ? 1 : 0;
 
@@ -398,7 +392,7 @@ class VoxelRayTracer {
     gl.setRenderTarget(this.sceneTarget);
     gl.render(this.displayScene, this.quadCamera);
 
-    this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight, 2.0);
+    this.applyPostUniforms(camera, s, this.sceneTarget!.texture, cssWidth, cssHeight);
 
     gl.setRenderTarget(null);
     gl.render(this.postScene, this.quadCamera);
@@ -412,7 +406,6 @@ class VoxelRayTracer {
     source: THREE.Texture,
     cssWidth: number,
     cssHeight: number,
-    rayLod: number,
   ) {
     const sunDir = sunDirection(s.time);
     this.sunWorld.copy(camera.position).addScaledVector(sunDir, 500);
@@ -431,7 +424,6 @@ class VoxelRayTracer {
     pu.uBloomIntensity.value = s.bloomIntensity;
     pu.uGodrays.value = s.godrays ? 1 : 0;
     pu.uFlare.value = s.godrays ? 1 : 0;
-    pu.uRayLod.value = rayLod;
   }
 }
 

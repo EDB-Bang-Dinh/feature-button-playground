@@ -191,92 +191,30 @@ struct Hit {
   vec3 emission;
 };
 
-// Single exact voxel shadow ray returning hit distance (-1.0 if unoccluded)
-float traceVoxelShadowRay(vec3 worldOrigin, vec3 worldNormal, vec3 rayDir, float maxDistance) {
-  vec3 ro = worldOrigin + worldNormal * 0.005;
-  vec3 gridRo = ro - uGridOrigin;
-  vec3 rd = safeDirection(rayDir);
-
-  vec3 invD = 1.0 / rd;
-  vec3 t0 = (vec3(0.0) - gridRo) * invD;
-  vec3 t1 = (vec3(GRID) - gridRo) * invD;
-  vec3 tNear = min(t0, t1);
-  vec3 tFar = max(t0, t1);
-  float tEnter = max(max(tNear.x, tNear.y), max(tNear.z, 0.0));
-  float tExit = min(min(tFar.x, tFar.y), tFar.z);
-  if (tEnter > tExit || tEnter > maxDistance) return -1.0;
-
-  vec3 entry = gridRo + rd * tEnter;
-  ivec3 cell = clamp(ivec3(floor(entry + rd * 1e-4)), ivec3(0), GRID - 1);
-  ivec3 stepI = ivec3(sign(rd));
-  vec3 stepF = vec3(stepI);
-  vec3 boundary = vec3(cell) + max(stepF, vec3(0.0));
-  vec3 tNext = (boundary - gridRo) * invD;
-  vec3 tDelta = abs(invD);
-
-  if (cell.x >= 0 && cell.y >= 0 && cell.z >= 0 && cell.x < GRID.x && cell.y < GRID.y && cell.z < GRID.z) {
-    if (texelFetch(uVolume, cell, 0).a > 0.5) return max(tEnter, 0.001);
-  }
-
-  float hitDist = tEnter;
-  for (int i = 0; i < 160; i++) {
-    if (tNext.x <= tNext.y && tNext.x <= tNext.z) {
-      hitDist = tNext.x;
-      cell.x += stepI.x;
-      tNext.x += tDelta.x;
-    } else if (tNext.y <= tNext.z) {
-      hitDist = tNext.y;
-      cell.y += stepI.y;
-      tNext.y += tDelta.y;
-    } else {
-      hitDist = tNext.z;
-      cell.z += stepI.z;
-      tNext.z += tDelta.z;
-    }
-    if (hitDist > tExit || hitDist > maxDistance) return -1.0;
-    if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= GRID.x || cell.y >= GRID.y || cell.z >= GRID.z) return -1.0;
-
-    if (texelFetch(uVolume, cell, 0).a > 0.5) {
-      return max(hitDist - tEnter, 0.001);
-    }
-  }
-  return -1.0;
+// The sun is a disc, not a point: a bigger softness gives a wider penumbra.
+float sunSoftness() {
+  return 1.0 / max(tan(uSunRadius), 0.02);
 }
 
-// Multi-sample cone-jittered voxel soft shadow with physically accurate distance-based penumbra
-float softShadow(vec3 origin, vec3 normal, vec3 dir, float coneAngle, float maxDistance) {
-  vec3 t, b;
-  orthonormalBasis(dir, t, b);
-
-  float centerHit = traceVoxelShadowRay(origin, normal, dir, maxDistance);
-  float radius = clamp(coneAngle, 0.005, 0.06);
-
-  float rot = hash21(gl_FragCoord.xy + fract(uTime) * 17.0) * 2.0 * PI;
-  float lit = (centerHit < 0.0) ? 1.0 : 0.0;
-  float totalHitDist = max(centerHit, 0.0);
-  float hitCount = (centerHit >= 0.0) ? 1.0 : 0.0;
-
-  for (int i = 0; i < 4; i++) {
-    float fi = float(i);
-    float r = sqrt((fi + 0.5) / 4.0) * radius;
-    float theta = fi * 2.39996323 + rot;
-    vec3 jitteredDir = normalize(dir + (t * cos(theta) + b * sin(theta)) * r);
-    float d = traceVoxelShadowRay(origin, normal, jitteredDir, maxDistance);
-    if (d < 0.0) {
-      lit += 1.0;
-    } else {
-      totalHitDist += d;
-      hitCount += 1.0;
-    }
+// Soft shadow marched through the signed voxel distance field. The field holds
+// the distance to the nearest solid surface, so the shadow boundary follows a
+// smooth gradient instead of the visible steps a few shadow rays would give.
+float softShadow(vec3 origin, vec3 normal, vec3 dir, float softness, float maxDistance) {
+  vec3 ro = origin + normal * 0.02;
+  vec3 gridRo = ro - uGridOrigin;
+  float res = 1.0;
+  float t = 0.05;
+  for (int i = 0; i < 64; i++) {
+    vec3 p = gridRo + dir * t;
+    if (p.x < 0.0 || p.y < 0.0 || p.z < 0.0 || p.x > float(GRID.x) || p.y > float(GRID.y) || p.z > float(GRID.z)) break;
+    float h = texture(uDist, p / vec3(GRID)).r;
+    if (h < 0.0) return 0.0;
+    res = min(res, softness * h / t);
+    if (res < 0.0005) return 0.0;
+    t += clamp(h * 0.75, 0.05, 3.0);
+    if (t > maxDistance) break;
   }
-
-  float visibility = lit / 5.0;
-  if (hitCount > 0.0) {
-    float avgDist = totalHitDist / hitCount;
-    float distSoften = clamp(avgDist / 18.0, 0.0, 1.0) * 0.25;
-    visibility = mix(distSoften, 1.0, visibility);
-  }
-  return visibility;
+  return clamp(res, 0.0, 1.0);
 }
 
 Hit intersectScene(vec3 ro, vec3 rd) {
@@ -404,7 +342,7 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
   vec3 radiance = vec3(0.0);
   float sunNd = max(dot(n, uLightDir), 0.0);
   if (sunNd > 0.0 && dot(uLightColor, vec3(1.0)) > 0.0) {
-    float visible = softShadow(p, n, uLightDir, 0.02, 200.0);
+    float visible = softShadow(p, n, uLightDir, sunSoftness(), 200.0);
     radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
@@ -414,12 +352,14 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo) {
       vec3 ld = lp * inversesqrt(d2);
       float ndl = max(dot(n, ld), 0.0);
       if (ndl <= 0.0) continue;
-      float visible = softShadow(p, n, ld, 0.04, sqrt(d2) - 0.2);
+      float visible = softShadow(p, n, ld, 12.0, sqrt(d2) - 0.2);
       radiance += uTorchColor * (ndl / (d2 + 1.0)) * (5.0 / PI) * albedo * visible;
     }
   }
   return radiance;
 }
+
+vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk);
 
 vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo) {
   vec3 g = p - uGridOrigin;
@@ -429,12 +369,26 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo) {
     ao = clamp(d * 0.2 + 0.6, 0.25, 1.0);
   }
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5 * ao;
-  return albedo * bounce;
+
+  // One indirect bounce per sample: a cosine-ish direction over the hemisphere,
+  // rotated per pixel so the samples are not the same set for every fragment.
+  int count = clamp(uMaxBounces, 0, 6);
+  vec3 indirect = vec3(0.0);
+  float rot = hash21(gl_FragCoord.xy) * 2.0 * PI;
+  for (int i = 0; i < 6; i++) {
+    if (i >= count) break;
+    vec3 d = fixedHemisphere(n, i, count);
+    vec3 rd = d * cos(rot) + cross(n, d) * sin(rot);
+    vec3 rad = secondaryRadiance(p + n * SHADOW_EPSILON, rd, false);
+    indirect += rad * albedo * 0.5;
+  }
+  if (count > 0) indirect /= float(count);
+  return albedo * bounce + indirect;
 }
 
-vec3 secondaryRadiance(vec3 ro, vec3 rd) {
+vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk) {
   Hit hit = intersectScene(ro, rd);
-  if (hit.kind == 0) return skyRadiance(rd, true);
+  if (hit.kind == 0) return skyRadiance(rd, withSunDisk);
   if (hit.kind == 3) return hit.emission;
   if (hit.kind == 2) return uWaterAmbient;
   vec3 p = ro + rd * hit.t;
@@ -443,8 +397,9 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd) {
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5;
   vec3 c = albedo * bounce * 0.6;
   float ndl = max(dot(n, uLightDir), 0.0);
-  if (ndl > 0.0 && softShadow(p, n, uLightDir, 0.02, 200.0) > 0.0) {
-    c += albedo * uLightColor * (ndl / PI) * waterAttenuation(p, uLightDir);
+  float vis = ndl > 0.0 ? softShadow(p, n, uLightDir, sunSoftness(), 200.0) : 0.0;
+  if (vis > 0.0) {
+    c += albedo * uLightColor * (ndl / PI) * vis * waterAttenuation(p, uLightDir);
   }
   return c;
 }
@@ -458,14 +413,15 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   float fresnel = fresnelDielectric(cosI, eta);
   float reflectance = clamp(0.22 + 0.78 * fresnel, 0.0, 1.0);
 
-  vec3 reflected = secondaryRadiance(p + n * SHADOW_EPSILON, reflect(rd, n));
+  vec3 reflected = secondaryRadiance(p + n * SHADOW_EPSILON, reflect(rd, n), true);
   vec3 col = reflected * reflectance + uWaterAmbient * (1.0 - reflectance);
 
   if (fromAbove) {
     vec3 hv = normalize(uLightDir - rd);
     float glint = pow(max(dot(n, hv), 0.0), 90.0);
-    if (glint > 1e-4 && softShadow(p, n, uLightDir, 0.02, 200.0) > 0.0) {
-      col += uLightColor * glint;
+    if (glint > 1e-4) {
+      float vis = softShadow(p, n, uLightDir, sunSoftness(), 200.0);
+      col += uLightColor * glint * vis;
     }
   }
   return col;
@@ -554,7 +510,6 @@ uniform sampler2D uAccum;
 uniform sampler2D uGBuffer;
 uniform vec2 uAccumSize;
 uniform float uExposure;
-uniform float uSamples;
 uniform float uDenoise;
 in vec2 vUv;
 out vec4 fragColor;
@@ -593,18 +548,40 @@ vec3 resample() {
   );
 }
 
-// Pass-through without spatial bleeding to eliminate any ghosting rectangular artifacts
-vec3 denoisePass(vec3 src, ivec2 p, int radius, float normalSigma, float depthSigma, float colorSigma) {
-  return src;
+// Cross-bilateral filter: neighbours only contribute when their guide-buffer
+// normal and depth match the centre, so the smoothing never bleeds across
+// silhouettes or into the sky.
+vec3 denoisePass(ivec2 p) {
+  vec3 center = fetchAccum(p);
+  vec3 g0 = gbuf(p);
+  float d0 = g0.z;
+  vec3 n0 = decodeNormal(g0);
+  float l0 = luma(center);
+  vec3 sum = vec3(0.0);
+  float wsum = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      ivec2 q = p + ivec2(x, y);
+      vec3 g = gbuf(q);
+      float wn = pow(max(dot(decodeNormal(g), n0), 0.0), 24.0);
+      float wd = exp(-abs(g.z - d0) * 120.0);
+      float wc = exp(-abs(luma(fetchAccum(q)) - l0) * 6.0);
+      float w = wn * wd * wc;
+      if (x == 0 && y == 0) w = max(w, 1e-3);
+      sum += fetchAccum(q) * w;
+      wsum += w;
+    }
+  }
+  return sum / max(wsum, 1e-4);
 }
 
 void main() {
   vec3 c;
+  ivec2 p = ivec2(floor(vUv * uAccumSize));
   if (uDenoise < 0.5) {
     c = resample();
   } else {
-    ivec2 p = ivec2(floor(vUv * uAccumSize));
-    c = fetchAccum(p);
+    c = denoisePass(p);
   }
 
   if (c.r != c.r || c.g != c.g || c.b != c.b || !(abs(c.r) < 1e8) || !(abs(c.g) < 1e8) || !(abs(c.b) < 1e8)) c = vec3(0.0);
@@ -625,7 +602,6 @@ uniform float uBloom;
 uniform float uBloomIntensity;
 uniform float uGodrays;
 uniform float uFlare;
-uniform float uRayLod;
 in vec2 vUv;
 out vec4 fragColor;
 
@@ -642,7 +618,7 @@ vec3 brightPass(vec2 uv) {
 }
 
 vec3 rayBright(vec2 uv) {
-  vec3 c = textureLod(uPT, uv, uRayLod).rgb;
+  vec3 c = texture(uPT, uv).rgb;
   float b = smoothstep(0.45, 0.92, luma(c));
   return c * b;
 }
@@ -666,19 +642,20 @@ void main() {
 
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 16.0;
-    vec2 uv = vUv;
+    vec2 delta = (uSunScreen - vUv) / 48.0;
+    float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    vec2 uv = vUv + delta * jitter;
     float illum = 1.0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 48; i++) {
       uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
         vec3 a = rayBright(uv);
         vec3 b = rayBright(uv + delta * 0.5);
         rays += (a + b) * 0.5 * illum;
       }
-      illum *= 0.88;
+      illum *= 0.96;
     }
-    rays /= 16.0;
+    rays /= 48.0;
   }
 
   vec3 flare = vec3(0.0);

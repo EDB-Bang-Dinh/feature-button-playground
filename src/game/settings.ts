@@ -61,7 +61,6 @@ export type Settings = {
   ptResolutionScale: number;
   ptMaxBounces: number;
   ptDenoiser: boolean;
-  ptAdaptiveRes: boolean;
 };
 
 export const DEFAULTS: Settings = {
@@ -122,9 +121,8 @@ export const DEFAULTS: Settings = {
   dpr: 1.5,
   pathTracing: true,
   ptResolutionScale: 1,
-  ptMaxBounces: 6,
+  ptMaxBounces: 2,
   ptDenoiser: false,
-  ptAdaptiveRes: true,
 };
 
 export const PRESETS: Record<string, Partial<Settings>> = {
@@ -443,7 +441,7 @@ export const GROUPS: { name: string; ctl: Ctl[] }[] = [
     ctl: [
       { k: "pathTracing", label: "Ray Tracing", t: "bool" },
       { k: "ptResolutionScale", label: "Độ phân giải PT", t: "num", min: 0.5, max: 1, step: 0.05 },
-      { k: "ptMaxBounces", label: "Số tia gián tiếp", t: "num", min: 2, max: 12, step: 1 },
+      { k: "ptMaxBounces", label: "Số tia gián tiếp", t: "num", min: 0, max: 6, step: 1 },
       { k: "ptDenoiser", label: "Bộ khử nhiễu", t: "bool" },
       { k: "bloom", label: "Bloom", t: "bool" },
       { k: "bloomIntensity", label: "Cường độ bloom", t: "num", min: 0, max: 4, step: 0.05 },
