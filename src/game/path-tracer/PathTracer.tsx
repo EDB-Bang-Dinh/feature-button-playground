@@ -93,8 +93,9 @@ class VoxelRayTracer {
     VOXEL_GRID.z,
   );
 
-  // Distance to the nearest solid cell for every cell of the same grid. The
-  // shadow march reads it to get a smooth penumbra out of the voxel geometry.
+  // Distance to the nearest solid cell for every cell of the same grid, with
+  // the position of that cell in the other three channels. The shadow march
+  // reads it to get a smooth penumbra out of the voxel geometry.
   private readonly distField = new THREE.Data3DTexture(
     buildVoxelDistanceField(getVoxelScene()),
     VOXEL_GRID.x,

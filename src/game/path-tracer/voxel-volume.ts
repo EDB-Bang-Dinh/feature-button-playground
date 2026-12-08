@@ -48,12 +48,25 @@ export function buildVoxelVolume(scene: VoxelScene): Uint8Array {
   return data;
 }
 
-// Exact Euclidean distance transform (Felzenszwalb & Huttenlocher): three
-// separable 1D passes over squared distances. A chamfer approximation would
-// quantise the field and show up as facets in the shadow penumbra.
+// Squared distance to the nearest site of the given mask, keeping the index of
+// that site so the direction to the closest surface can be recovered.
 const EMPTY_CELL = 1e6;
 
-function edt1d(f: Float32Array, n: number, d: Float32Array, v: Int32Array, z: Float32Array) {
+type Sites = {
+  sq: Float32Array;
+  x: Int32Array;
+  y: Int32Array;
+  z: Int32Array;
+};
+
+function edt1d(
+  f: Float32Array,
+  n: number,
+  d: Float32Array,
+  site: Int32Array,
+  v: Int32Array,
+  z: Float32Array,
+) {
   let k = 0;
   v[0] = 0;
   z[0] = -Infinity;
@@ -74,75 +87,133 @@ function edt1d(f: Float32Array, n: number, d: Float32Array, v: Int32Array, z: Fl
     while (z[k + 1]! < q) k++;
     const p = v[k]!;
     d[q] = (q - p) * (q - p) + f[p]!;
+    site[q] = p;
   }
 }
 
-// Signed distance field of the voxel grid: the distance (in world units) from
-// every cell centre to the nearest solid surface, negative inside a solid.
-// The soft shadow marches this field, so the penumbra of the sun is a smooth
-// gradient instead of the steps a few shadow rays would give.
-export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
-  // RGBA half floats: the distance in the red channel, the rest is padding.
-  const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
+// Exact Euclidean distance transform (Felzenszwalb & Huttenlocher) over the
+// sites of the mask: three separable 1D passes over squared distances.
+function nearestSites(mask: Uint8Array, GX: number, GY: number, GZ: number): Sites {
   const cells = GX * GY * GZ;
-  const dist = new Float32Array(cells);
-  dist.fill(EMPTY_CELL);
-
   const index = (x: number, y: number, z: number) => (z * GY + y) * GX + x;
-  const mark = (wx: number, wy: number, wz: number) => {
-    const x = wx + INDEX_OFFSET.x,
-      y = wy + INDEX_OFFSET.y,
-      z = wz + INDEX_OFFSET.z;
-    if (x < 0 || y < 0 || z < 0 || x >= GX || y >= GY || z >= GZ) return;
-    dist[index(x, y, z)] = 0;
-  };
-  for (const [x, y, z] of scene.blocks) mark(x, y, z);
-  for (const [x = 0, y = 0, z = 0] of scene.trunks) mark(x, y, z);
-  for (const [x = 0, y = 0, z = 0] of scene.leaves) mark(x, y, z);
+  const sq = new Float32Array(cells).fill(EMPTY_CELL);
+  const siteX = new Int32Array(cells).fill(-1);
+  const siteY = new Int32Array(cells).fill(-1);
+  const siteZ = new Int32Array(cells).fill(-1);
 
   const maxLen = Math.max(GX, GY, GZ);
   const line = new Float32Array(maxLen);
   const lineOut = new Float32Array(maxLen);
+  const lineSite = new Int32Array(maxLen);
+  const carryX = new Int32Array(maxLen);
+  const carryY = new Int32Array(maxLen);
   const v = new Int32Array(maxLen);
   const zArr = new Float32Array(maxLen + 1);
+
+  for (let i = 0; i < cells; i++) if (mask[i]) sq[i] = 0;
 
   // Pass along x.
   for (let z = 0; z < GZ; z++) {
     for (let y = 0; y < GY; y++) {
       const base = index(0, y, z);
-      for (let x = 0; x < GX; x++) line[x] = dist[base + x]!;
-      edt1d(line, GX, lineOut, v, zArr);
-      for (let x = 0; x < GX; x++) dist[base + x] = lineOut[x]!;
+      for (let x = 0; x < GX; x++) line[x] = sq[base + x]!;
+      edt1d(line, GX, lineOut, lineSite, v, zArr);
+      for (let x = 0; x < GX; x++) {
+        sq[base + x] = lineOut[x]!;
+        siteX[base + x] = lineSite[x]!;
+      }
     }
   }
-  // Pass along y.
+  // Pass along y, carrying the x coordinate of the site.
   for (let z = 0; z < GZ; z++) {
     for (let x = 0; x < GX; x++) {
-      for (let y = 0; y < GY; y++) line[y] = dist[index(x, y, z)]!;
-      edt1d(line, GY, lineOut, v, zArr);
-      for (let y = 0; y < GY; y++) dist[index(x, y, z)] = lineOut[y]!;
+      for (let y = 0; y < GY; y++) {
+        const i = index(x, y, z);
+        line[y] = sq[i]!;
+        carryX[y] = siteX[i]!;
+      }
+      edt1d(line, GY, lineOut, lineSite, v, zArr);
+      for (let y = 0; y < GY; y++) {
+        const i = index(x, y, z);
+        sq[i] = lineOut[y]!;
+        siteY[i] = lineSite[y]!;
+        siteX[i] = carryX[lineSite[y]!]!;
+      }
     }
   }
-  // Pass along z.
+  // Pass along z, carrying the x and y coordinates of the site.
   for (let y = 0; y < GY; y++) {
     for (let x = 0; x < GX; x++) {
-      for (let z = 0; z < GZ; z++) line[z] = dist[index(x, y, z)]!;
-      edt1d(line, GZ, lineOut, v, zArr);
-      for (let z = 0; z < GZ; z++) dist[index(x, y, z)] = lineOut[z]!;
+      for (let z = 0; z < GZ; z++) {
+        const i = index(x, y, z);
+        line[z] = sq[i]!;
+        carryX[z] = siteX[i]!;
+        carryY[z] = siteY[i]!;
+      }
+      edt1d(line, GZ, lineOut, lineSite, v, zArr);
+      for (let z = 0; z < GZ; z++) {
+        const i = index(x, y, z);
+        sq[i] = lineOut[z]!;
+        siteZ[i] = lineSite[z]!;
+        siteX[i] = carryX[lineSite[z]!]!;
+        siteY[i] = carryY[lineSite[z]!]!;
+      }
     }
   }
+  return { sq, x: siteX, y: siteY, z: siteZ };
+}
 
-  // Signed distance to the surface of the solid cell (its centre is half a unit
-  // away), stored as half floats so the texture can be filtered linearly. The
-  // value is capped so it never overflows the half float range. The distance
-  // goes into the red channel of an RGBA texture, the rest is padding.
+// Distance field of the voxel grid: for every cell, the distance to the centre
+// of the nearest solid cell and where that centre is. The shadow march uses
+// the position to test whether that solid sits in front of the ray and how
+// wide it looks, so the penumbra follows the real shape of the sun disc. The
+// distance itself is exact (Felzenszwalb & Huttenlocher); a chamfer
+// approximation would quantise the field and show up as facets in the penumbra.
+export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
+  const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
+  const cells = GX * GY * GZ;
+  const index = (x: number, y: number, z: number) => (z * GY + y) * GX + x;
+
+  const solid = new Uint8Array(cells);
+  const mark = (wx: number, wy: number, wz: number) => {
+    const x = wx + INDEX_OFFSET.x,
+      y = wy + INDEX_OFFSET.y,
+      z = wz + INDEX_OFFSET.z;
+    if (x < 0 || y < 0 || z < 0 || x >= GX || y >= GY || z >= GZ) return;
+    solid[index(x, y, z)] = 1;
+  };
+  for (const [x, y, z] of scene.blocks) mark(x, y, z);
+  for (const [x = 0, y = 0, z = 0] of scene.trunks) mark(x, y, z);
+  for (const [x = 0, y = 0, z = 0] of scene.leaves) mark(x, y, z);
+
+  const sites = nearestSites(solid, GX, GY, GZ);
+
+  // Red channel: the distance to the nearest solid cell centre. Green, blue and
+  // alpha: the position of that centre in grid cells, so the shader can tell
+  // whether the solid is in front of the ray and how much of the sun disc it
+  // covers.
   const out = new Uint16Array(cells * 4);
-  for (let i = 0; i < cells; i++) {
-    const d = Math.min(Math.sqrt(dist[i]!) - 0.5, MAX_FIELD_DISTANCE);
-    out[i * 4] = toHalf(d);
-    out[i * 4 + 1] = 0;
-    out[i * 4 + 2] = 0;
-    out[i * 4 + 3] = toHalf(1);
+  for (let cz = 0; cz < GZ; cz++) {
+    for (let cy = 0; cy < GY; cy++) {
+      for (let cx = 0; cx < GX; cx++) {
+        const i = index(cx, cy, cz);
+        const sx = sites.x[i]!,
+          sy = sites.y[i]!,
+          sz = sites.z[i]!;
+        if (sx < 0) {
+          out[i * 4] = toHalf(MAX_FIELD_DISTANCE);
+          out[i * 4 + 1] = 0;
+          out[i * 4 + 2] = 0;
+          out[i * 4 + 3] = 0;
+          continue;
+        }
+        const dist = Math.min(Math.sqrt(sites.sq[i]!), MAX_FIELD_DISTANCE);
+        out[i * 4] = toHalf(dist);
+        out[i * 4 + 1] = toHalf(sx + 0.5);
+        out[i * 4 + 2] = toHalf(sy + 0.5);
+        out[i * 4 + 3] = toHalf(sz + 0.5);
+      }
+    }
   }
   return out;
 }
