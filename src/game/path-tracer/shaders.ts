@@ -620,6 +620,7 @@ void main() {
 export const POST_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D uPT;
+uniform sampler2D uGBuffer;
 uniform vec2 uResolution;
 uniform vec2 uSunScreen;
 uniform float uSunVisible;
@@ -649,6 +650,12 @@ vec3 rayBright(vec2 uv) {
   return c * b;
 }
 
+// Depth of the primary hit from the guide buffer, normalised over its 110
+// world-unit range. 1.0 means the ray left the world and sees the sky.
+float gbufDepth(vec2 uv) {
+  return texture(uGBuffer, uv).z;
+}
+
 void main() {
   float aspect = uResolution.x / max(uResolution.y, 1.0);
   vec3 base = sampleSource(vUv);
@@ -668,20 +675,31 @@ void main() {
 
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 48.0;
+    const int RAY_STEPS = 64;
+    float d0 = gbufDepth(vUv);
+    vec2 delta = (uSunScreen - vUv) / float(RAY_STEPS);
     float jitter = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y));
     vec2 uv = vUv + delta * jitter;
     float illum = 1.0;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < RAY_STEPS; i++) {
       uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
-        vec3 a = rayBright(uv);
-        vec3 b = rayBright(uv + delta * 0.5);
-        rays += (a + b) * 0.5 * illum;
+        float dd = gbufDepth(uv);
+        // Only the open sky carries the sun. Without this the march also
+        // gathers sunlit grass and torch glow, which is what turned the effect
+        // into a spray of colour rather than beams.
+        float source = mix(0.2, 1.0, smoothstep(0.98, 0.999, dd));
+        rays += rayBright(uv) * source * illum;
+        // A surface nearer than the one being shaded stands between the
+        // camera and the sunlit air, so it and everything behind it lose the
+        // beam. The dark gaps are what make the shafts separate.
+        float occl = 1.0 - smoothstep(d0 - 0.03, d0, dd);
+        illum *= mix(0.25, 1.0, occl) * 0.97;
+      } else {
+        illum *= 0.97;
       }
-      illum *= 0.96;
     }
-    rays /= 48.0;
+    rays /= float(RAY_STEPS);
   }
 
   vec3 flare = vec3(0.0);
@@ -707,7 +725,7 @@ void main() {
 
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
-  col += rays * 1.6 * uGodrays;
+  col += rays * 2.2 * uGodrays;
   col += flare * uFlare;
 
   col = clamp(col, vec3(0.0), vec3(1.0));
