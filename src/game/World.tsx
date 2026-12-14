@@ -18,19 +18,36 @@ import { BlendFunction, ToneMappingMode } from "postprocessing";
 import * as THREE from "three";
 import { PathTracer } from "./path-tracer/PathTracer";
 import { useGame } from "./settings";
-import { buildTerrainChunks } from "./voxel-mesher";
+import { buildChunkMesh, type ChunkMesh } from "./voxel-mesher";
 import {
-  SIZE,
+  CHUNK,
+  TORCH_COUNT,
   WATER,
-  TORCHES,
-  getVoxelScene,
-  hash,
+  WINDOW,
+  chunkIndex,
+  getChunk,
   height,
+  isTreeColumn,
+  nearestTorches,
   skyColor,
   sunDirection,
 } from "./terrain";
 
 export { height } from "./terrain";
+
+// Written by FirstPersonMovement every frame. The systems that stream geometry
+// around the player read it instead of going through React state, so walking
+// costs nothing until a chunk boundary is crossed.
+const playerPosition = new THREE.Vector3(10, 9.5, -10);
+
+// Chunks of terrain kept alive around the player. WINDOW is the side of the
+// voxel box the tracer marches, so this radius covers the same ground.
+const CHUNK_RADIUS = Math.ceil(WINDOW / 2 / CHUNK);
+// The water plane is centred on the player and reaches a little past the chunk
+// ring, so its edge reads as the horizon. It stays close to the old world scale
+// because the wave grid is a fixed number of segments: a much larger plane would
+// stretch the same vertices into flat ramps.
+const WATER_SPAN = WINDOW + CHUNK * 2;
 
 function noiseTex() {
   const c = document.createElement("canvas");
@@ -129,8 +146,14 @@ const U = {
 };
 
 const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean }) {
-  const { blocks, trunks, leaves, grass } = useMemo(getVoxelScene, []);
-  const terrainChunks = useMemo(() => buildTerrainChunks(blocks), [blocks]);
+  const [center, setCenter] = useState(() => ({
+    cx: chunkIndex(playerPosition.x),
+    cz: chunkIndex(playerPosition.z),
+  }));
+  const meshes = useRef(new Map<string, ChunkMesh>());
+  // Bumped whenever the streamed mesh list changes; the list itself lives in a ref
+  // so building a chunk costs a re-render rather than a state snapshot.
+  const [, setRevision] = useState(0);
   const tex = useMemo(noiseTex, []);
   const boxGeo = useMemo(() => new THREE.BoxGeometry(), []);
   const tRef = useRef<THREE.InstancedMesh>(null),
@@ -152,6 +175,65 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
     });
     return pathTracing ? material : sway(material, U.grass);
   }, [pathTracing]);
+
+  // Chunks are built a few per frame, nearest first: a full ring would take
+  // hundreds of milliseconds and would stall the frame it was built in.
+  useFrame(() => {
+    if (pathTracing) return;
+    const cx = chunkIndex(playerPosition.x),
+      cz = chunkIndex(playerPosition.z);
+    if (cx !== center.cx || cz !== center.cz) {
+      setCenter({ cx, cz });
+      return;
+    }
+    const ring: { key: string; d2: number }[] = [];
+    for (let dz = -CHUNK_RADIUS; dz <= CHUNK_RADIUS; dz++)
+      for (let dx = -CHUNK_RADIUS; dx <= CHUNK_RADIUS; dx++)
+        ring.push({ key: `${cx + dx}:${cz + dz}`, d2: dx * dx + dz * dz });
+    ring.sort((a, b) => a.d2 - b.d2);
+    const wanted = new Set(ring.map((r) => r.key));
+    let changed = false;
+    for (const [key, mesh] of meshes.current)
+      if (!wanted.has(key)) {
+        mesh.geometry.dispose();
+        meshes.current.delete(key);
+        changed = true;
+      }
+    let budget = 3;
+    for (const { key } of ring) {
+      if (budget <= 0) break;
+      if (meshes.current.has(key)) continue;
+      const [kx, kz] = key.split(":");
+      meshes.current.set(key, buildChunkMesh(Number(kx), Number(kz)));
+      budget--;
+      changed = true;
+    }
+    if (changed) setRevision((r) => r + 1);
+  });
+
+  useEffect(
+    () => () => {
+      meshes.current.forEach(({ geometry }) => geometry.dispose());
+      meshes.current.clear();
+    },
+    [],
+  );
+
+  const content = useMemo(() => {
+    const trunks: number[][] = [],
+      leaves: number[][] = [],
+      grass: number[][] = [];
+    for (let dz = -CHUNK_RADIUS; dz <= CHUNK_RADIUS; dz++)
+      for (let dx = -CHUNK_RADIUS; dx <= CHUNK_RADIUS; dx++) {
+        const chunk = getChunk(center.cx + dx, center.cz + dz);
+        trunks.push(...chunk.trunks);
+        leaves.push(...chunk.leaves);
+        grass.push(...chunk.grass);
+      }
+    return { trunks, leaves, grass };
+  }, [center]);
+  const { trunks, leaves, grass } = content;
+
   useEffect(() => {
     const m = new THREE.Matrix4();
     trunks.forEach(([x, y, z], i) => {
@@ -173,10 +255,6 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
     });
     gRef.current!.instanceMatrix.needsUpdate = true;
   }, [trunks, leaves, grass]);
-  useEffect(
-    () => () => terrainChunks.forEach(({ geometry }) => geometry.dispose()),
-    [terrainChunks],
-  );
   const crossGeo = useMemo(() => {
     const a = new THREE.PlaneGeometry(1, 1),
       b = new THREE.PlaneGeometry(1, 1);
@@ -190,9 +268,13 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
     return g;
   }, []);
   const enableShadows = !pathTracing;
+  // The instanced meshes size themselves from their count, which only changes when
+  // the ring is re-centred. Streaming a chunk into an existing ring must not
+  // remount them, because the matrices are written once per ring.
+  const ringKey = `${center.cx}:${center.cz}`;
   return (
     <group>
-      {terrainChunks.map(({ key, geometry }) => (
+      {Array.from(meshes.current.values()).map(({ key, geometry }) => (
         <mesh
           key={key}
           geometry={geometry}
@@ -203,6 +285,7 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
         </mesh>
       ))}
       <instancedMesh
+        key={`t${ringKey}`}
         ref={tRef}
         args={[undefined, undefined, trunks.length]}
         frustumCulled={false}
@@ -213,6 +296,7 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
         <meshStandardMaterial color="#5b3d22" map={tex} roughness={0.9} />
       </instancedMesh>
       <instancedMesh
+        key={`l${ringKey}`}
         ref={lRef}
         args={[boxGeo, leafMat, leaves.length]}
         frustumCulled={false}
@@ -220,6 +304,7 @@ const Terrain = memo(function Terrain({ pathTracing }: { pathTracing: boolean })
         receiveShadow={enableShadows}
       />
       <instancedMesh
+        key={`g${ringKey}`}
         ref={gRef}
         args={[crossGeo, grassMat, grass.length]}
         frustumCulled={false}
@@ -264,6 +349,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
 
   useEffect(() => {
     camera.rotation.order = "YXZ";
+    playerPosition.copy(camera.position);
   }, [camera]);
 
   useEffect(() => {
@@ -354,15 +440,8 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
   const collidesWithTree = (x: number, z: number, feet: number) => {
     for (let tx = Math.floor(x) - 1; tx <= Math.floor(x) + 1; tx++) {
       for (let tz = Math.floor(z) - 1; tz <= Math.floor(z) + 1; tz++) {
+        if (!isTreeColumn(tx, tz)) continue;
         const ground = height(tx, tz);
-        if (
-          hash(tx, tz) >= 0.025 ||
-          ground <= WATER + 1 ||
-          ground >= 10 ||
-          Math.abs(tx) >= 33 ||
-          Math.abs(tz) >= 33
-        )
-          continue;
         const insideTree = Math.hypot(x - tx, z - tz) < 0.72;
         const overlapsTree = feet < ground + 6.5 && feet + 1.7 > ground;
         if (insideTree && overlapsTree) return true;
@@ -391,8 +470,10 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
     if (movement.lengthSq() > 0) movement.normalize().multiplyScalar(dt * 5.5 * sprint);
 
     const feet = camera.position.y - 1.62;
-    const x = THREE.MathUtils.clamp(camera.position.x + movement.x, -34, 34);
-    const z = THREE.MathUtils.clamp(camera.position.z + movement.z, -34, 34);
+    // No world edge any more: the terrain is generated around the player, so the
+    // only bounds are the ones the geometry itself imposes.
+    const x = camera.position.x + movement.x;
+    const z = camera.position.z + movement.z;
     const nextGround = height(Math.round(x), Math.round(z)) + 0.5;
     const canStep = nextGround - feet <= 1.05;
     if (canStep && !collidesWithTree(x, camera.position.z, feet)) camera.position.x = x;
@@ -413,6 +494,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
       camera.position.y = nextFeet + 1.62;
       grounded.current = false;
     }
+    playerPosition.copy(camera.position);
   });
 
   return null;
@@ -421,7 +503,7 @@ const FirstPersonMovement = memo(function FirstPersonMovement() {
 export function World() {
   const s = useGame();
   const enableShadows = !s.pathTracing && s.shadows;
-  const { scene, setDpr } = useThree();
+  const { scene, setDpr, camera } = useThree();
   useEffect(() => setDpr(s.dpr), [s.dpr, setDpr]);
   const sun = useRef<THREE.DirectionalLight>(null),
     hemi = useRef<THREE.HemisphereLight>(null),
@@ -429,6 +511,15 @@ export function World() {
   const [sunMesh, setSunMesh] = useState<THREE.Mesh | null>(null);
   const torchLights = useRef<(THREE.PointLight | null)[]>([]);
   const waterRef = useRef<THREE.Mesh>(null);
+  // The sun, moon, stars and cloud walls travel with the player, so the fixed-size
+  // sky rig reads as an infinitely large one.
+  const skyRef = useRef<THREE.Group>(null);
+  // Chunk the decorative systems (torches, fireflies, precipitation) are built for.
+  // Only a chunk crossing re-renders them.
+  const [home, setHome] = useState(() => ({
+    cx: chunkIndex(playerPosition.x),
+    cz: chunkIndex(playerPosition.z),
+  }));
   const flash = useRef(0);
   const clock = useRef(0);
   const timeUpdate = useRef(0);
@@ -479,28 +570,31 @@ export function World() {
   );
 
   const partCount = s.weather === "clear" ? 0 : Math.floor(2500 * s.particleDensity);
+  const homeX = home.cx * CHUNK + CHUNK / 2;
+  const homeZ = home.cz * CHUNK + CHUNK / 2;
   const partGeo = useMemo(() => {
     const g = new THREE.BufferGeometry(),
       p = new Float32Array(partCount * 3),
       r = new Float32Array(partCount);
     for (let i = 0; i < partCount; i++) {
-      p[i * 3] = (Math.random() - 0.5) * 80;
+      p[i * 3] = homeX + (Math.random() - 0.5) * 80;
       p[i * 3 + 1] = Math.random() * 50;
-      p[i * 3 + 2] = (Math.random() - 0.5) * 80;
+      p[i * 3 + 2] = homeZ + (Math.random() - 0.5) * 80;
       r[i] = Math.random();
     }
     g.setAttribute("position", new THREE.BufferAttribute(p, 3));
     g.setAttribute("aR", new THREE.BufferAttribute(r, 1));
     return g;
-  }, [partCount]);
+  }, [partCount, homeX, homeZ]);
+  useEffect(() => () => partGeo.dispose(), [partGeo]);
   const flyGeo = useMemo(() => {
     const n = Math.max(10, Math.floor(150 * s.particleDensity)),
       g = new THREE.BufferGeometry(),
       p = new Float32Array(n * 3),
       r = new Float32Array(n);
     for (let i = 0; i < n; i++) {
-      const x = (Math.random() - 0.5) * 50,
-        z = (Math.random() - 0.5) * 50;
+      const x = homeX + (Math.random() - 0.5) * 50,
+        z = homeZ + (Math.random() - 0.5) * 50;
       p[i * 3] = x;
       p[i * 3 + 1] =
         Math.max(height(Math.round(x), Math.round(z)), WATER) + 1.5 + Math.random() * 2;
@@ -510,7 +604,8 @@ export function World() {
     g.setAttribute("position", new THREE.BufferAttribute(p, 3));
     g.setAttribute("aR", new THREE.BufferAttribute(r, 1));
     return g;
-  }, [s.particleDensity]);
+  }, [s.particleDensity, homeX, homeZ]);
+  useEffect(() => () => flyGeo.dispose(), [flyGeo]);
 
   useEffect(() => {
     const l = sun.current;
@@ -548,6 +643,12 @@ export function World() {
       }
     }
     if (waterRef.current) {
+      // The plane travels with the player, snapped to a chunk so its vertices keep
+      // landing on the same world coordinates. The waves are functions of world
+      // position, so the surface does not swim when the plane moves.
+      const waterX = chunkIndex(camera.position.x) * CHUNK;
+      const waterZ = chunkIndex(camera.position.z) * CHUNK;
+      waterRef.current.position.set(waterX, WATER + 0.08, waterZ);
       const geometry = waterRef.current.geometry;
       const position = geometry.attributes["position"] as THREE.BufferAttribute;
       let baseline = geometry.userData["baseline"] as Float32Array | undefined;
@@ -558,8 +659,8 @@ export function World() {
       if (rasterPhase) {
         const phase = t * (1.1 + g.windStrength * 0.5);
         for (let i = 0; i < position.count; i++) {
-          const x = baseline[i * 3]!;
-          const z = -baseline[i * 3 + 1]!;
+          const x = baseline[i * 3]! + waterX;
+          const z = -baseline[i * 3 + 1]! + waterZ;
           const longWave = Math.sin((x + z * 0.28) * 0.3 + phase);
           const crossWave = Math.sin((z - x * 0.22) * 0.52 - phase * 1.2);
           const ripple = Math.sin((x - z) * 1.05 + phase * 1.7);
@@ -576,8 +677,12 @@ export function World() {
     const day = sunDir.y > 0;
     const lightDir = day ? sunDir : sunDir.clone().negate();
     if (sun.current) {
-      sun.current.position.copy(lightDir).multiplyScalar(80);
-      sun.current.target.position.set(0, 0, 0);
+      // The shadow frustum is a box around the light's target, so both have to sit
+      // on the player; otherwise the lit area stays parked at the world origin.
+      sun.current.position
+        .copy(camera.position)
+        .addScaledVector(lightDir, g.shadowDistance + 40);
+      sun.current.target.position.copy(camera.position);
       sun.current.target.updateMatrixWorld();
       const sunCol = new THREE.Color(
         1,
@@ -640,6 +745,10 @@ export function World() {
     partU.uColor.value.set(snow ? "#ffffff" : "#aec4dd");
     flyU.uTime.value = t;
     flyU.uVis.value = 0.1 + 0.9 * nightF;
+    skyRef.current?.position.set(camera.position.x, 0, camera.position.z);
+    const homeCx = chunkIndex(camera.position.x),
+      homeCz = chunkIndex(camera.position.z);
+    if (homeCx !== home.cx || homeCz !== home.cz) setHome({ cx: homeCx, cz: homeCz });
     if (scene.fog instanceof THREE.FogExp2) {
       scene.fog.color.copy(sky);
       scene.fog.density = g.fogDensity * (g.weather === "clear" ? 1 : g.weather === "snow" ? 3 : 2);
@@ -649,6 +758,10 @@ export function World() {
 
   const precip = rasterLook && s.weather !== "clear" && partCount > 0;
   const showGod = s.godrays && sunMesh && sunDir.y > 0.02;
+  // The visible torches are the ones nearest the player, capped at the number of
+  // light slots the tracer gives a single frame, so the night lamps keep arriving
+  // however far the player walks.
+  const torchList = useMemo(() => nearestTorches(homeX, homeZ), [homeX, homeZ]);
   const cloudPlanes: { position: [number, number, number]; rotation: number }[] = [
     { position: [0, s.cloudHeight + 15, -105], rotation: 0 },
     { position: [105, s.cloudHeight + 15, 0], rotation: -Math.PI / 2 },
@@ -658,32 +771,49 @@ export function World() {
   return (
     <>
       <FirstPersonMovement />
-      {rasterLook && sunDir.y > -0.05 && (
-        <Sky
-          sunPosition={sunDir.clone().multiplyScalar(100)}
-          rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)}
-          mieCoefficient={s.mie}
-          mieDirectionalG={0.88}
-          turbidity={s.weather === "clear" ? 2 : 12}
-          distance={4000}
-        />
-      )}
-      {rasterLook && s.stars && (
-        <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />
-      )}
-      <mesh ref={setSunMesh} position={sunDir.clone().multiplyScalar(220)}>
-        <sphereGeometry args={[8, 16, 16]} />
-        <meshBasicMaterial
-          color={[3, 2.6, 1.8]}
-          transparent
-          opacity={sunDir.y > 0 ? 1 : 0}
-          fog={false}
-        />
-      </mesh>
-      <mesh position={sunDir.clone().multiplyScalar(-220)}>
-        <sphereGeometry args={[5, 16, 16]} />
-        <meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />
-      </mesh>
+      <group ref={skyRef}>
+        {rasterLook && sunDir.y > -0.05 && (
+          <Sky
+            sunPosition={sunDir.clone().multiplyScalar(100)}
+            rayleigh={s.scattering * (s.weather === "clear" ? 1 : 0.3)}
+            mieCoefficient={s.mie}
+            mieDirectionalG={0.88}
+            turbidity={s.weather === "clear" ? 2 : 12}
+            distance={4000}
+          />
+        )}
+        {rasterLook && s.stars && (
+          <Stars radius={300} depth={60} count={2000} factor={5} fade speed={0.5} />
+        )}
+        <mesh ref={setSunMesh} position={sunDir.clone().multiplyScalar(220)}>
+          <sphereGeometry args={[8, 16, 16]} />
+          <meshBasicMaterial
+            color={[3, 2.6, 1.8]}
+            transparent
+            opacity={sunDir.y > 0 ? 1 : 0}
+            fog={false}
+          />
+        </mesh>
+        <mesh position={sunDir.clone().multiplyScalar(-220)}>
+          <sphereGeometry args={[5, 16, 16]} />
+          <meshBasicMaterial color={[1.4, 1.5, 1.8]} fog={false} />
+        </mesh>
+        {rasterLook &&
+          s.clouds &&
+          cloudPlanes.map(({ position, rotation }, index) => (
+            <mesh key={index} position={position} rotation-y={rotation}>
+              <planeGeometry args={[320, 80]} />
+              <shaderMaterial
+                vertexShader="varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }"
+                fragmentShader={cloudFrag}
+                uniforms={cloudU}
+                transparent
+                depthWrite={false}
+                side={THREE.DoubleSide}
+              />
+            </mesh>
+          ))}
+      </group>
       {rasterLook && s.fog && <fogExp2 attach="fog" args={["#ffffff", s.fogDensity]} />}
       <hemisphereLight ref={hemi} groundColor="#3a3020" />
       <directionalLight
@@ -706,11 +836,11 @@ export function World() {
       {s.water && (
         <mesh
           ref={waterRef}
-          position={[0, WATER + 0.08, 0]}
+          position={[playerPosition.x, WATER + 0.08, playerPosition.z]}
           rotation-x={-Math.PI / 2}
           receiveShadow={enableShadows}
         >
-          <planeGeometry args={[SIZE, SIZE, s.waterSegments, s.waterSegments]} />
+          <planeGeometry args={[WATER_SPAN, WATER_SPAN, s.waterSegments, s.waterSegments]} />
           {rasterLook ? (
             <MeshReflectorMaterial
               mirror={Math.min(s.reflection, 0.6)}
@@ -752,21 +882,6 @@ export function World() {
           )}
         </mesh>
       )}
-      {rasterLook &&
-        s.clouds &&
-        cloudPlanes.map(({ position, rotation }, index) => (
-          <mesh key={index} position={position} rotation-y={rotation}>
-            <planeGeometry args={[320, 80]} />
-            <shaderMaterial
-              vertexShader="varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }"
-              fragmentShader={cloudFrag}
-              uniforms={cloudU}
-              transparent
-              depthWrite={false}
-              side={THREE.DoubleSide}
-            />
-          </mesh>
-        ))}
       {precip && (
         <points geometry={partGeo}>
           <shaderMaterial
@@ -791,7 +906,7 @@ export function World() {
         </points>
       )}
       {s.torches &&
-        TORCHES.map(([x, z], i) => {
+        torchList.map(([x, z], i) => {
           const y = Math.max(height(x, z), WATER) + 1;
           return (
             <group key={i} position={[x, y, z]}>

@@ -13,6 +13,9 @@ precision highp float;
 precision highp int;
 uniform highp sampler3D uVolume;
 uniform vec3 uGridOrigin;
+// Centre of the voxel window in world x/z. The water surface is bounded by the
+// window, so it has to travel with it instead of staying at the world origin.
+uniform vec2 uWaterCenter;
 uniform vec3 uCamPos;
 uniform vec3 uCamForward;
 uniform vec3 uCamRight;
@@ -254,7 +257,7 @@ Hit intersectScene(vec3 ro, vec3 rd) {
     float waterT = (uWaterY - ro.y) / rd.y;
     if (waterT > 1e-4 && waterT < hit.t) {
       vec3 p = ro + rd * waterT;
-      if (abs(p.x) < WATER_HALF_EXTENT && abs(p.z) < WATER_HALF_EXTENT) {
+      if (abs(p.x - uWaterCenter.x) < WATER_HALF_EXTENT && abs(p.z - uWaterCenter.y) < WATER_HALF_EXTENT) {
         hit.kind = 2;
         hit.t = waterT;
         hit.normal = waterNormal(vec2(p.x, p.z), 1.0);
@@ -512,7 +515,7 @@ void main() {
     float waterT = (uWaterY - uCamPos.y) / rd.y;
     if (waterT > 1e-4 && waterT < depth) {
       vec3 p = uCamPos + rd * waterT;
-      if (abs(p.x) < WATER_HALF_EXTENT && abs(p.z) < WATER_HALF_EXTENT) {
+      if (abs(p.x - uWaterCenter.x) < WATER_HALF_EXTENT && abs(p.z - uWaterCenter.y) < WATER_HALF_EXTENT) {
         n = waterNormal(vec2(p.x, p.z), rd.y > 0.0 ? -1.0 : 1.0);
         depth = waterT;
         isWater = 1.0;

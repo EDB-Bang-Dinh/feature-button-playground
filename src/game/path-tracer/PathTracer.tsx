@@ -2,13 +2,22 @@ import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { useGame, type Settings } from "../settings";
-import { getVoxelScene, height, skyColor, sunDirection, TORCHES, WATER } from "../terrain";
 import {
-  buildVoxelDistanceField,
-  buildVoxelVolume,
+  TORCH_COUNT,
+  WATER,
+  WINDOW,
+  height,
+  skyColor,
+  sunDirection,
+  windowOrigin,
+} from "../terrain";
+import {
   VOXEL_GRID,
-  VOXEL_GRID_ORIGIN,
+  buildVoxelDistanceField,
+  buildVoxelWindow,
+  gridOrigin,
 } from "./voxel-volume";
+import type { WindowReply, WindowRequest } from "./voxel-worker";
 import {
   DISPLAY_FRAGMENT,
   FULLSCREEN_VERTEX,
@@ -22,13 +31,13 @@ const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
 const SUN_ANGULAR_RADIUS = 0.02;
+// A torch slot that no torch fills: far enough below the world that its inverse
+// square term contributes nothing.
+const TORCH_OFF = -1000;
 // The water absorption coefficient is per world unit; at full strength a few units
 // of depth already cut the light to ~0, which made everything seen underwater black.
 const WATER_ABSORB_SCALE = 0.06;
 const TORCH_COLOR = new THREE.Color(1, 0.45, 0.16);
-const TORCH_POSITIONS = TORCHES.map(
-  ([x, z]) => new THREE.Vector3(x, Math.max(height(x, z), WATER) + 1 + TORCH_FLAME_LIFT, z),
-);
 const QUAD_VERTICES = new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]);
 
 function disableRayTracing() {
@@ -86,27 +95,37 @@ function createQuadScene(geometry: THREE.BufferGeometry, material: THREE.ShaderM
 }
 
 class VoxelRayTracer {
+  // The window of voxels the tracer marches, anchored to a chunk boundary and
+  // re-centred on the player as they walk. Its contents and its distance field
+  // are rebuilt in a worker because a full rebuild costs a few hundred ms.
+  private originX: number;
+  private originZ: number;
+
   private readonly volume = new THREE.Data3DTexture(
-    buildVoxelVolume(getVoxelScene()),
+    new Uint8Array(VOXEL_GRID.x * VOXEL_GRID.y * VOXEL_GRID.z * 4),
     VOXEL_GRID.x,
     VOXEL_GRID.y,
     VOXEL_GRID.z,
   );
 
-  // Distance to the nearest solid cell for every cell of the same grid, with
-  // the position of that cell in the other three channels. The shadow march
-  // reads it to get a smooth penumbra out of the voxel geometry.
+  // Distance to the nearest solid cell for every cell of the same grid. The
+  // shadow march reads it to get a smooth penumbra out of the voxel geometry.
   private readonly distField = new THREE.Data3DTexture(
-    buildVoxelDistanceField(getVoxelScene()),
+    new Uint16Array(VOXEL_GRID.x * VOXEL_GRID.y * VOXEL_GRID.z * 4),
     VOXEL_GRID.x,
     VOXEL_GRID.y,
     VOXEL_GRID.z,
   );
+
+  private readonly worker: Worker;
+  private requestSeq = 0;
+  private pendingId = 0;
 
   private readonly traceUniforms = {
     uVolume: { value: this.volume },
     uDist: { value: this.distField },
-    uGridOrigin: { value: VOXEL_GRID_ORIGIN.clone() },
+    uGridOrigin: { value: new THREE.Vector3() },
+    uWaterCenter: { value: new THREE.Vector2() },
     uCamPos: { value: new THREE.Vector3() },
     uCamForward: { value: new THREE.Vector3() },
     uCamRight: { value: new THREE.Vector3() },
@@ -129,7 +148,9 @@ class VoxelRayTracer {
     uWaterAmbient: { value: new THREE.Vector3() },
     uTime: { value: 0 },
     uWaveAmp: { value: 0.05 },
-    uTorchPos: { value: TORCH_POSITIONS.map((p) => p.clone()) },
+    uTorchPos: {
+      value: Array.from({ length: TORCH_COUNT }, () => new THREE.Vector3(0, TORCH_OFF, 0)),
+    },
     uTorchColor: { value: new THREE.Vector3() },
     uTorchEmission: { value: new THREE.Vector3() },
   };
@@ -206,7 +227,16 @@ class VoxelRayTracer {
   private readonly sunWorld = new THREE.Vector3();
   private readonly sunView = new THREE.Vector3();
 
-  constructor() {
+  constructor(center: THREE.Vector3) {
+    this.originX = windowOrigin(center.x);
+    this.originZ = windowOrigin(center.z);
+    const built = buildVoxelWindow(this.originX, this.originZ);
+    (this.volume.image as { data: Uint8Array }).data = built.volume;
+    (this.distField.image as { data: Uint16Array }).data = buildVoxelDistanceField(built.solid);
+    this.applyTorches([]);
+    this.traceUniforms.uGridOrigin.value.copy(gridOrigin(this.originX, this.originZ));
+    this.traceUniforms.uWaterCenter.value.set(this.originX + WINDOW / 2, this.originZ + WINDOW / 2);
+
     this.volume.format = THREE.RGBAFormat;
     this.volume.type = THREE.UnsignedByteType;
     this.volume.minFilter = THREE.NearestFilter;
@@ -226,6 +256,49 @@ class VoxelRayTracer {
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
     this.displayScene = createQuadScene(this.quad, this.display);
     this.postScene = createQuadScene(this.quad, this.post);
+
+    this.worker = new Worker(new URL("./voxel-worker.ts", import.meta.url), { type: "module" });
+    this.worker.onmessage = (event: MessageEvent<WindowReply>) => this.applyWindow(event.data);
+  }
+
+  private applyWindow(reply: WindowReply) {
+    this.pendingId = 0;
+    (this.volume.image as { data: Uint8Array }).data = reply.volume;
+    (this.distField.image as { data: Uint16Array }).data = reply.dist;
+    this.volume.needsUpdate = true;
+    this.distField.needsUpdate = true;
+    this.originX = reply.originX;
+    this.originZ = reply.originZ;
+    this.traceUniforms.uGridOrigin.value.copy(gridOrigin(reply.originX, reply.originZ));
+    this.traceUniforms.uWaterCenter.value.set(reply.originX + WINDOW / 2, reply.originZ + WINDOW / 2);
+    this.applyTorches(reply.torches);
+  }
+
+  private applyTorches(torches: [number, number][]) {
+    const slots = this.traceUniforms.uTorchPos.value as THREE.Vector3[];
+    slots.forEach((slot, i) => {
+      const torch = torches[i];
+      if (!torch) {
+        slot.set(0, TORCH_OFF, 0);
+        return;
+      }
+      const [x, z] = torch;
+      slot.set(x, Math.max(height(x, z), WATER) + 1 + TORCH_FLAME_LIFT, z);
+    });
+  }
+
+  // Walking across a chunk boundary moves the window, so the voxel box and its
+  // distance field are rebuilt for the new centre. Only one request is in flight
+  // at a time; the previous window keeps rendering until the new one arrives.
+  private streamWindow(camera: THREE.PerspectiveCamera) {
+    const wantedX = windowOrigin(camera.position.x);
+    const wantedZ = windowOrigin(camera.position.z);
+    if (wantedX === this.originX && wantedZ === this.originZ) return;
+    if (this.pendingId === this.requestSeq) return;
+    const id = ++this.requestSeq;
+    this.pendingId = id;
+    const request: WindowRequest = { id, originX: wantedX, originZ: wantedZ };
+    this.worker.postMessage(request);
   }
 
   render(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, settings: Settings): "active" {
@@ -233,6 +306,7 @@ class VoxelRayTracer {
     const cssHeight = gl.domElement.height;
 
     camera.updateMatrixWorld();
+    this.streamWindow(camera);
 
     const { width, height: depth } = computeRenderSize(
       cssWidth,
@@ -252,6 +326,7 @@ class VoxelRayTracer {
   }
 
   dispose() {
+    this.worker.terminate();
     this.volume.dispose();
     this.distField.dispose();
     this.ray.dispose();
@@ -444,7 +519,7 @@ export function PathTracer() {
 
     let tracer: VoxelRayTracer;
     try {
-      tracer = new VoxelRayTracer();
+      tracer = new VoxelRayTracer(camera.position);
     } catch (error) {
       console.error(
         "Ray tracer failed to initialize; falling back to rasterized rendering.",
@@ -459,7 +534,7 @@ export function PathTracer() {
       tracerRef.current = null;
       tracer.dispose();
     };
-  }, [gl]);
+  }, [gl, camera]);
 
   useFrame(() => {
     const tracer = tracerRef.current;

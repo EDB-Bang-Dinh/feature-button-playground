@@ -1,51 +1,57 @@
 import * as THREE from "three";
-import type { VoxelScene } from "../terrain";
+import { WINDOW, WINDOW_Y, WINDOW_Y_BELOW, columnVoxels } from "../terrain";
 
-export const VOXEL_GRID = { x: 72, y: 32, z: 72 } as const;
-const INDEX_OFFSET = { x: 36, y: 8, z: 36 } as const;
-// Distance field values above this are clamped: beyond it nothing changes the
-// shadow, and it keeps the value inside the half float range.
+// The tracer marches a fixed-size box of voxels that follows the player, so the
+// world can be generated forever without growing the texture or the shader
+// constants. `originX`/`originZ` are the world coordinates of cell 0 and stay on
+// a chunk boundary, which keeps the box stable while the player walks inside it.
+export const VOXEL_GRID = { x: WINDOW, y: WINDOW_Y, z: WINDOW } as const;
 const MAX_FIELD_DISTANCE = 24;
 
-// Each voxel is a unit cube centered on its integer world coordinate, so the grid's minimum corner sits half a unit below.
-export const VOXEL_GRID_ORIGIN = new THREE.Vector3(
-  -INDEX_OFFSET.x - 0.5,
-  -INDEX_OFFSET.y - 0.5,
-  -INDEX_OFFSET.z - 0.5,
-);
+const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
+const CELLS = GX * GY * GZ;
 
-const TRUNK_COLOR = new THREE.Color("#5b3d22");
-const LEAF_COLOR = new THREE.Color("#3f8a2c");
+const cellIndex = (x: number, y: number, z: number) => (z * GY + y) * GX + x;
+
+export function gridOrigin(originX: number, originZ: number) {
+  return new THREE.Vector3(originX - 0.5, -WINDOW_Y_BELOW - 0.5, originZ - 0.5);
+}
 
 function toByte(value: number) {
   return Math.round(THREE.MathUtils.clamp(value, 0, 1) * 255);
 }
 
-function writeVoxel(data: Uint8Array, wx: number, wy: number, wz: number, color: THREE.Color) {
-  const x = wx + INDEX_OFFSET.x,
-    y = wy + INDEX_OFFSET.y,
-    z = wz + INDEX_OFFSET.z;
-  if (x < 0 || y < 0 || z < 0 || x >= VOXEL_GRID.x || y >= VOXEL_GRID.y || z >= VOXEL_GRID.z)
-    return;
-  const i = ((z * VOXEL_GRID.y + y) * VOXEL_GRID.x + x) * 4;
-  data[i] = toByte(color.r);
-  data[i + 1] = toByte(color.g);
-  data[i + 2] = toByte(color.b);
-  data[i + 3] = 255;
-}
+const colorScratch = new THREE.Color();
 
-export function buildVoxelVolume(scene: VoxelScene): Uint8Array {
-  const data = new Uint8Array(VOXEL_GRID.x * VOXEL_GRID.y * VOXEL_GRID.z * 4);
-  for (const [x, y, z, color] of scene.blocks) writeVoxel(data, x, y, z, color);
-  for (const cube of scene.trunks) {
-    const [x = 0, y = 0, z = 0] = cube;
-    writeVoxel(data, x, y, z, TRUNK_COLOR);
+export type VoxelWindow = {
+  volume: Uint8Array;
+  solid: Uint8Array;
+  originX: number;
+  originZ: number;
+};
+
+export function buildVoxelWindow(originX: number, originZ: number): VoxelWindow {
+  const volume = new Uint8Array(CELLS * 4);
+  const solid = new Uint8Array(CELLS);
+
+  for (let gz = 0; gz < GZ; gz++) {
+    const wz = originZ + gz;
+    for (let gx = 0; gx < GX; gx++) {
+      const wx = originX + gx;
+      for (const [y, packed] of columnVoxels(wx, wz)) {
+        const gy = y + WINDOW_Y_BELOW;
+        if (gy < 0 || gy >= GY) continue;
+        const i = cellIndex(gx, gy, gz);
+        colorScratch.setHex(packed);
+        volume[i * 4] = toByte(colorScratch.r);
+        volume[i * 4 + 1] = toByte(colorScratch.g);
+        volume[i * 4 + 2] = toByte(colorScratch.b);
+        volume[i * 4 + 3] = 255;
+        solid[i] = 1;
+      }
+    }
   }
-  for (const cube of scene.leaves) {
-    const [x = 0, y = 0, z = 0] = cube;
-    writeVoxel(data, x, y, z, LEAF_COLOR);
-  }
-  return data;
+  return { volume, solid, originX, originZ };
 }
 
 // Squared distance to the nearest site of the given mask, keeping the index of
@@ -93,9 +99,9 @@ function edt1d(
 
 // Exact Euclidean distance transform (Felzenszwalb & Huttenlocher) over the
 // sites of the mask: three separable 1D passes over squared distances.
-function nearestSites(mask: Uint8Array, GX: number, GY: number, GZ: number): Sites {
-  const cells = GX * GY * GZ;
-  const index = (x: number, y: number, z: number) => (z * GY + y) * GX + x;
+function nearestSites(mask: Uint8Array): Sites {
+  const index = cellIndex;
+  const cells = CELLS;
   const sq = new Float32Array(cells).fill(EMPTY_CELL);
   const siteX = new Int32Array(cells).fill(-1);
   const siteY = new Int32Array(cells).fill(-1);
@@ -163,7 +169,7 @@ function nearestSites(mask: Uint8Array, GX: number, GY: number, GZ: number): Sit
   return { sq, x: siteX, y: siteY, z: siteZ };
 }
 
-// Distance field of the voxel grid: for every cell, the distance from its
+// Distance field of the voxel window: for every cell, the distance from its
 // centre to the nearest solid surface. The shadow march needs the clearance
 // to the geometry, not to a cell centre: how far the light ray passes from
 // the surface is what decides how much of the sun disc the geometry covers,
@@ -174,28 +180,13 @@ function nearestSites(mask: Uint8Array, GX: number, GY: number, GZ: number): Sit
 // in a small window around it: a cell that is only diagonally next to it can
 // have the closer surface. A chamfer approximation would quantise the field
 // and show up as facets in the penumbra.
-export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
-  const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
-  const cells = GX * GY * GZ;
-  const index = (x: number, y: number, z: number) => (z * GY + y) * GX + x;
-
-  const solid = new Uint8Array(cells);
-  const mark = (wx: number, wy: number, wz: number) => {
-    const x = wx + INDEX_OFFSET.x,
-      y = wy + INDEX_OFFSET.y,
-      z = wz + INDEX_OFFSET.z;
-    if (x < 0 || y < 0 || z < 0 || x >= GX || y >= GY || z >= GZ) return;
-    solid[index(x, y, z)] = 1;
-  };
-  for (const [x, y, z] of scene.blocks) mark(x, y, z);
-  for (const [x = 0, y = 0, z = 0] of scene.trunks) mark(x, y, z);
-  for (const [x = 0, y = 0, z = 0] of scene.leaves) mark(x, y, z);
-
-  const sites = nearestSites(solid, GX, GY, GZ);
+export function buildVoxelDistanceField(solid: Uint8Array): Uint16Array {
+  const index = cellIndex;
+  const sites = nearestSites(solid);
 
   // Red channel: the distance to the nearest solid surface. The other channels
   // are unused, the shader only reads the clearance.
-  const out = new Uint16Array(cells * 4);
+  const out = new Uint16Array(CELLS * 4);
   for (let cz = 0; cz < GZ; cz++) {
     for (let cy = 0; cy < GY; cy++) {
       for (let cx = 0; cx < GX; cx++) {
@@ -238,12 +229,14 @@ export function buildVoxelDistanceField(scene: VoxelScene): Uint16Array {
   return out;
 }
 
-// IEEE 754 float32 -> float16.
+// IEEE 754 float32 -> float16. The scratch pair is hoisted because a window
+// rebuild converts every cell of the grid, and allocating per call showed up in
+// the measured rebuild cost.
+const halfF32 = new Float32Array(1);
+const halfI32 = new Int32Array(halfF32.buffer);
 function toHalf(value: number): number {
-  const f32 = new Float32Array(1);
-  const i32 = new Int32Array(f32.buffer);
-  f32[0] = value;
-  const x = i32[0]!;
+  halfF32[0] = value;
+  const x = halfI32[0]!;
   const sign = (x >> 16) & 0x8000;
   let mantissa = (x >> 12) & 0x07ff;
   const exponent = (x >> 23) & 0xff;
