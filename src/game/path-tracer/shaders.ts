@@ -633,26 +633,6 @@ out vec4 fragColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-float postHash(vec2 p) {
-  vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-  q += dot(q, q.yzx + 33.33);
-  return fract((q.x + q.y) * q.z);
-}
-
-// Deterministic value noise across the angle around the sun. The shafts are
-// drawn from this rather than from the sun disc, so their width and colour
-// stay put whatever the sky around the sun is doing.
-float shaftNoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float a = postHash(i);
-  float b = postHash(i + vec2(1.0, 0.0));
-  float c = postHash(i + vec2(0.0, 1.0));
-  float d = postHash(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
 vec3 sampleSource(vec2 uv) {
   return texture(uPT, uv).rgb;
 }
@@ -702,28 +682,6 @@ void main() {
       illum *= 0.96;
     }
     rays /= 48.0;
-
-    // Fake crepuscular shafts: a band of noise swept around the sun in screen
-    // space. The march above only smears what the sky already shows, so on its
-    // own the beams stay thin and disappear whenever the sun is low.
-    vec2 sd = vec2((vUv.x - uSunScreen.x) * aspect, vUv.y - uSunScreen.y);
-    float sr = length(sd);
-    float sa = atan(sd.y, sd.x);
-    float drift = uTime * 0.02;
-    float broad = shaftNoise(vec2(sa * 3.1 + drift, 1.7));
-    float fine = shaftNoise(vec2(sa * 8.7 - drift * 1.4, 4.3));
-    float shaft = smoothstep(0.42, 0.86, broad) + smoothstep(0.55, 0.95, fine) * 0.6;
-    float reach = exp(-sr * 1.9) * smoothstep(0.0, 0.05, sr);
-    vec3 shaftCol = mix(
-      vec3(1.0, 0.74, 0.4),
-      vec3(1.0, 0.46, 0.52),
-      0.5 + 0.5 * sin(sa * 1.7 + uTime * 0.05)
-    );
-    shaftCol = mix(shaftCol, vec3(0.62, 0.82, 1.0), smoothstep(0.2, 0.8, sr));
-    // Signed, not additive: the lit beams are balanced by darker gaps between them,
-    // the way real crepuscular rays read against a bright sky. Adding light on top
-    // of an already bright frame just washes the whole sky to white.
-    rays += (shaft - 0.55) * reach * shaftCol * mix(1.0, 0.45, smoothstep(0.7, 0.95, luma(base))) * 0.22;
   }
 
   vec3 flare = vec3(0.0);
