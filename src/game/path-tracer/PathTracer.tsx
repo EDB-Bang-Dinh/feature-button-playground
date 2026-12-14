@@ -183,7 +183,6 @@ class VoxelRayTracer {
     uBloomIntensity: { value: 0.4 },
     uGodrays: { value: 1 },
     uFlare: { value: 1 },
-    uGBuffer: { value: null as THREE.Texture | null },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -426,7 +425,6 @@ class VoxelRayTracer {
     pu.uBloomIntensity.value = s.bloomIntensity;
     pu.uGodrays.value = s.godrays ? 1 : 0;
     pu.uFlare.value = s.godrays ? 1 : 0;
-    pu.uGBuffer.value = this.gbuffer?.texture ?? null;
   }
 }
 
