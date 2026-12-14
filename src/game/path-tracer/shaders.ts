@@ -688,20 +688,20 @@ void main() {
 
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 72.0;
+    vec2 delta = (uSunScreen - vUv) / 48.0;
     float jitter = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y));
     vec2 uv = vUv + delta * jitter;
     float illum = 1.0;
-    for (int i = 0; i < 72; i++) {
+    for (int i = 0; i < 48; i++) {
       uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
         vec3 a = rayBright(uv);
         vec3 b = rayBright(uv + delta * 0.5);
         rays += (a + b) * 0.5 * illum;
       }
-      illum *= 0.978;
+      illum *= 0.96;
     }
-    rays /= 72.0;
+    rays /= 48.0;
 
     // Fake crepuscular shafts: a band of noise swept around the sun in screen
     // space. The march above only smears what the sky already shows, so on its
@@ -713,15 +713,17 @@ void main() {
     float broad = shaftNoise(vec2(sa * 3.1 + drift, 1.7));
     float fine = shaftNoise(vec2(sa * 8.7 - drift * 1.4, 4.3));
     float shaft = smoothstep(0.42, 0.86, broad) + smoothstep(0.55, 0.95, fine) * 0.6;
-    float reach = exp(-sr * 1.7) * smoothstep(0.0, 0.03, sr);
+    float reach = exp(-sr * 1.9) * smoothstep(0.0, 0.05, sr);
     vec3 shaftCol = mix(
       vec3(1.0, 0.74, 0.4),
       vec3(1.0, 0.46, 0.52),
       0.5 + 0.5 * sin(sa * 1.7 + uTime * 0.05)
     );
     shaftCol = mix(shaftCol, vec3(0.62, 0.82, 1.0), smoothstep(0.2, 0.8, sr));
-    // Shafts read strongest against the darker parts of the frame.
-    rays += shaft * reach * shaftCol * mix(1.0, 0.35, smoothstep(0.5, 0.95, luma(base))) * 0.35;
+    // Signed, not additive: the lit beams are balanced by darker gaps between them,
+    // the way real crepuscular rays read against a bright sky. Adding light on top
+    // of an already bright frame just washes the whole sky to white.
+    rays += (shaft - 0.55) * reach * shaftCol * mix(1.0, 0.45, smoothstep(0.7, 0.95, luma(base))) * 0.22;
   }
 
   vec3 flare = vec3(0.0);
