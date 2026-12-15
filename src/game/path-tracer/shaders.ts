@@ -210,60 +210,28 @@ struct Hit {
 float sunSoftness() {
   return tan(uSunRadius);
 }
-// One shadow ray through the voxel grid: returns the distance to the first
-// solid cell along dir, or a negative value when nothing stands between the
-// surface and the light. The shape of a shadow has to come from this traversal:
-// a cell corner is shared by four cells, so the distance field, sampled at cell
-// centres, never reaches zero there and cannot place a shadow on its own.
-float traceVoxelShadowRay(vec3 origin, vec3 normal, vec3 dir, float maxDistance) {
-  vec3 ro = origin + normal * 0.08;
-  float hitT;
-  ivec3 hitCell;
-  vec3 hitNormal;
-  vec3 hitAlbedo;
-  if (dda(ro - uGridOrigin, dir, maxDistance, hitT, hitCell, hitNormal, hitAlbedo)) {
-    return hitT;
-  }
-  return -1.0;
-}
-
-// The width of the penumbra comes from a fixed set of rays spread over the cone
-// the light source subtends; the fraction that reaches the light is the
-// visibility. The cone is rotated once per pixel by a position hash and never by
-// uTime, so the soft edge keeps its shape while the camera moves.
+// Soft shadow marched through the distance field. The field holds the clearance
+// to the nearest solid surface, so a sample that passes a body closely sees it as
+// a wide cone and is shadowed, one that passes far away stays lit; stepping by a
+// fraction of that clearance keeps the march short.
 float softShadow(vec3 origin, vec3 normal, vec3 dir, float coneAngle, float maxDistance) {
-  vec3 t, b;
-  orthonormalBasis(dir, t, b);
-
-  float centerHit = traceVoxelShadowRay(origin, normal, dir, maxDistance);
-  float radius = clamp(coneAngle, 0.005, 0.06);
-
-  float rot = hash21(gl_FragCoord.xy) * 2.0 * PI;
-  float lit = (centerHit < 0.0) ? 1.0 : 0.0;
-  float totalHitDist = max(centerHit, 0.0);
-  float hitCount = (centerHit >= 0.0) ? 1.0 : 0.0;
-
-  for (int i = 0; i < 8; i++) {
-    float fi = float(i);
-    float r = sqrt((fi + 0.5) / 8.0) * radius;
-    float theta = fi * 2.39996323 + rot;
-    vec3 jitteredDir = normalize(dir + (t * cos(theta) + b * sin(theta)) * r);
-    float d = traceVoxelShadowRay(origin, normal, jitteredDir, maxDistance);
-    if (d < 0.0) {
-      lit += 1.0;
-    } else {
-      totalHitDist += d;
-      hitCount += 1.0;
+  vec3 ro = origin + normal * 0.08;
+  float res = 1.0;
+  float t = 0.25;
+  float k = clamp(0.035 / max(coneAngle, 0.005), 4.0, 18.0);
+  for (int i = 0; i < 36; i++) {
+    if (t > maxDistance) break;
+    vec3 p = ro + dir * t;
+    vec3 g = p - uGridOrigin;
+    if (g.x < 0.0 || g.y < 0.0 || g.z < 0.0 || g.x >= float(GRID.x) || g.y >= float(GRID.y) || g.z >= float(GRID.z)) {
+      break;
     }
+    float dist = texture(uDist, (g + 0.5) / vec3(GRID)).r * 24.0;
+    if (dist < 0.08) return 0.0;
+    res = min(res, k * dist / t);
+    t += clamp(dist * 0.75, 0.2, 2.5);
   }
-
-  float visibility = lit / 9.0;
-  if (hitCount > 0.0) {
-    float avgDist = totalHitDist / hitCount;
-    float distSoften = clamp(avgDist / 18.0, 0.0, 1.0) * 0.25;
-    visibility = mix(distSoften, 1.0, visibility);
-  }
-  return visibility;
+  return clamp(res, 0.0, 1.0);
 }
 
 Hit intersectScene(vec3 ro, vec3 rd) {
@@ -322,43 +290,46 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float toSun = max(dot(dAz, sunAz), 0.0);
   float band = pow(1.0 - up, 7.0);
   c += vec3(1.0, 0.5, 0.3) * band * (0.25 + 0.9 * toSun) * uDayFactor;
-  float sd = max(dot(d, uLightDir), 0.0);
-  c += uLightColor * 0.25 * pow(sd, 10.0);
-  // The disc is measured as an angle, not as a dot product, because a dot-product
-  // threshold stretches the same circle into a band across the wide axis.
-  // uLightDir is mirrored after sunset so the moon still lights from above, so the
-  // disc follows the day factor rather than the light direction — otherwise a warm
-  // sun appears where the moon is.
-  float sunFactor = clamp(uDayFactor * 2.0, 0.0, 1.0);
-  if (withDisk && sunFactor > 0.0) {
-    vec3 sunVec = d - uLightDir;
-    sunVec.y *= 1.15;
-    float angDist = length(sunVec);
-    float sunDisc = 1.0 - smoothstep(0.018, 0.023, angDist);
-    float innerHalo = exp(-angDist * 45.0) * 0.35;
-    c += vec3(2.2, 1.95, 1.55) * sunDisc * sunFactor;
-    c += uLightColor * innerHalo * sunFactor;
-  }
   float night = 1.0 - uDayFactor;
   if (night > 0.05) {
     vec2 sc = d.xz / max(d.y, 0.08) * 90.0;
     float h = hash21(floor(sc));
     c += vec3(smoothstep(0.986, 1.0, h)) * night * smoothstep(0.1, 0.5, up) * 0.8;
   }
+  // Clouds first, so the disc can be drawn over them and stay readable.
+  float cloudMask = 0.0;
   if (d.y > 0.02) {
     float t = (CLOUD_HEIGHT - uCamPos.y) / d.y;
     vec2 baseUv =
       (uCamPos.xz + d.xz * t) * (CLOUD_SCALE * 1.4) + vec2(uTime * 0.012, uTime * 0.005);
     float n1 = fbm2(baseUv);
     float n2 = fbm2(baseUv + sunAz.xz * 0.05 + vec2(0.025));
-    float density = smoothstep(0.45, 0.72, n1);
+    float density = smoothstep(0.46, 0.74, n1);
     if (density > 0.001) {
       float thickness = clamp((n1 - n2) * 6.5 + 0.35, 0.0, 1.0);
-      vec3 cloudDark = mix(vec3(0.18, 0.22, 0.32), vec3(0.35, 0.42, 0.56), uDayFactor);
-      vec3 cloudBright = mix(vec3(0.5, 0.42, 0.52), vec3(1.05, 1.02, 0.96), uDayFactor);
+      vec3 cloudDark = mix(vec3(0.2, 0.24, 0.35), vec3(0.38, 0.45, 0.6), uDayFactor);
+      vec3 cloudBright = mix(vec3(0.55, 0.45, 0.55), vec3(1.05, 1.02, 0.96), uDayFactor);
       vec3 cloudCol = mix(cloudDark, cloudBright, thickness);
       float horizonFade = smoothstep(0.02, 0.15, d.y);
-      c = mix(c, cloudCol, density * horizonFade * 0.98);
+      cloudMask = density * horizonFade * 0.92;
+      c = mix(c, cloudCol, cloudMask);
+    }
+  }
+  // The disc is drawn after the cloud layer and only partly dimmed by it, so a
+  // band passing in front softens the sun instead of erasing it.
+  // uDayFactor is the true sun elevation (clamp(sunDir.y * 2 + 0.2, 0, 1)) while
+  // uLightDir is mirrored after sunset so the moon still lights from above, so the
+  // elevation gates are expressed through uDayFactor: sunFactor is the requested
+  // clamp(elevation * 5 + 0.5, 0, 1), and the disc keeps its own gate at
+  // elevation > 0, which is uDayFactor > 0.2. Gating on uLightDir.y instead would
+  // paint a warm sun where the moon is.
+  float sd = max(dot(d, uLightDir), 0.0);
+  float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
+  if (sunFactor > 0.0) {
+    c += uLightColor * (0.06 * pow(sd, 32.0) + 0.25 * pow(sd, 256.0)) * sunFactor;
+    if (withDisk && uDayFactor > 0.2) {
+      float sunDisc = smoothstep(0.999, 0.99945, sd);
+      c += vec3(5.5, 4.8, 3.6) * sunDisc * sunFactor * (1.0 - cloudMask * 0.45);
     }
   }
   return c;
@@ -547,47 +518,6 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   return col;
 }
 
-// True volumetric in-scatter. The march walks the primary ray and asks, at each
-// sample, whether the sun has a clear line to that point, so the shafts are cut
-// by the canopy exactly where the leaves block the disc.
-//
-// The march starts 2.5 units along the ray: sampling the air right in front of
-// the lens is what drew a bright wedge across the grass at the player's feet.
-// No per-pixel offset either — jittering the start of the march makes
-// neighbouring pixels land on different sides of a leaf edge, and the ground
-// turns into dark stripes. Sampling the middle of each slice keeps it smooth.
-vec3 volumetricSunShafts(vec3 ro, vec3 rd, float maxDist) {
-  if (uLightDir.y <= 0.02 || dot(uLightColor, vec3(1.0)) <= 0.01) return vec3(0.0);
-  float startT = 2.5;
-  float marchDist = min(maxDist, 45.0);
-  if (marchDist <= startT) return vec3(0.0);
-
-  float cosTheta = dot(rd, uLightDir);
-  float g = 0.72;
-  float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.04), 1.5));
-  phase = clamp(phase, 0.2, 2.8);
-
-  const int STEPS = 20;
-  float stepSize = (marchDist - startT) / float(STEPS);
-  float t = startT + stepSize * 0.5;
-
-  float litAccum = 0.0;
-  for (int i = 0; i < STEPS; i++) {
-    vec3 samplePos = ro + rd * t;
-    // In-scatter only exists in air; underwater the light is handled by the
-    // caustics and the absorption term instead.
-    if (!(uWaterOn > 0.5 && samplePos.y < uWaterY)) {
-      if (traceVoxelShadowRay(samplePos, vec3(0.0), uLightDir, 120.0) < 0.0) {
-        litAccum += 1.0;
-      }
-    }
-    t += stepSize;
-  }
-
-  float density = (litAccum / float(STEPS)) * ((marchDist - startT) / 45.0);
-  return uLightColor * phase * density * 0.12;
-}
-
 void main() {
   vec3 dir = rayDirection(gl_FragCoord.xy);
 
@@ -606,13 +536,6 @@ void main() {
     vec3 p = uCamPos + dir * primaryT;
     float sunVis = 1.0;
     radiance = rayDirect(p, hit.normal, hit.albedo, sunVis) + rayIndirect(p, hit.normal, hit.albedo, sunVis);
-  }
-
-  // The volume fills only the air the primary ray really crossed. A ray that
-  // ends in the sky adds none of it, so the background keeps the brightness it
-  // had before this pass existed.
-  if (hit.kind == 1 || hit.kind == 2) {
-    radiance += volumetricSunShafts(uCamPos, dir, primaryT);
   }
 
   if (submerged) {
@@ -763,7 +686,6 @@ void main() {
 export const POST_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D uPT;
-uniform sampler2D uGBuffer;
 uniform vec2 uResolution;
 uniform vec2 uSunScreen;
 uniform float uSunVisible;
@@ -788,14 +710,15 @@ vec3 brightPass(vec2 uv) {
   return c * b;
 }
 
-// Dùng độ sâu vật cản từ uGBuffer: vùng trời trống (depth >= 0.998) cho tia nắng đi qua,
-// tán cây và địa hình (depth < 0.998) che khuất tạo thành các luồng tia nắng dài rõ nét
+// The shaft source is the frame itself: only pixels bright enough to be open sky
+// feed the march, so terrain and canopy that sit in front of the sun occlude the
+// beam and the shafts stretch out long between the leaves.
 vec3 rayBright(vec2 uv) {
-  float depth = texture(uGBuffer, uv).b;
-  float isSky = step(0.998, depth);
+  vec3 c = sampleSource(uv);
+  float skyMask = smoothstep(0.58, 0.82, luma(c));
   float distToSun = length(uv - uSunScreen);
-  float sunSource = exp(-distToSun * 7.5);
-  return vec3(1.0, 0.92, 0.78) * sunSource * isSky;
+  float sunWeight = exp(-distToSun * 4.5);
+  return vec3(1.0, 0.9, 0.72) * skyMask * sunWeight;
 }
 
 void main() {
@@ -817,19 +740,19 @@ void main() {
 
   vec3 rays = vec3(0.0);
   if (uGodrays > 0.5 && uSunVisible > 0.5) {
-    vec2 delta = (uSunScreen - vUv) / 110.0;
+    vec2 delta = (uSunScreen - vUv) / 100.0;
     float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
     vec2 uv = vUv + delta * jitter;
     float illum = 1.0;
-    for (int i = 0; i < 110; i++) {
+    for (int i = 0; i < 100; i++) {
       uv += delta;
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
         vec3 a = rayBright(uv);
         rays += a * illum;
       }
-      illum *= 0.978;
+      illum *= 0.976;
     }
-    rays /= 110.0;
+    rays /= 100.0;
   }
 
   vec3 flare = vec3(0.0);
@@ -856,15 +779,15 @@ void main() {
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
 
-  // Cộng các luồng tia nắng dài màu vàng nhạt/trắng, giảm ở tâm mặt trời để không cháy sáng
+  // Long gold/white shafts, damped at the disc so the sun stays a round dot
+  // instead of a white blob, and the 7-colour flare keeps its own weight.
   float sunDist = length((vUv - uSunScreen) * vec2(aspect, 1.0));
-  float centerDamp = smoothstep(0.02, 0.18, sunDist);
-  col += rays * mix(0.15, 1.45, centerDamp) * uGodrays;
+  float centerDamp = smoothstep(0.02, 0.16, sunDist);
+  col += rays * mix(0.2, 2.4, centerDamp) * uGodrays;
 
   col += flare * uFlare;
 
-  // Nén vùng sáng cao mềm mại để giữ đĩa mặt trời tròn rõ và màu flare 7 màu
-  col = col / (1.0 + max(vec3(0.0), col - 0.85) * 0.65);
+  col = col / (1.0 + max(vec3(0.0), col - 0.88) * 0.6);
   col = clamp(col, vec3(0.0), vec3(1.0));
   fragColor = vec4(col, 1.0);
 }
