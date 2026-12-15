@@ -99,6 +99,18 @@ vec3 waterNormal(vec2 xz, float signY) {
   return signY * normalize(vec3(-dhx, 1.0, -dhz));
 }
 
+// Two crossing wave trains focus the light into the net of bright lines that
+// dance on a lake floor. Deterministic in uTime, so it matches the rest of the
+// renderer: no sampling, no accumulation, every frame is the final picture.
+float waterCaustics(vec2 xz) {
+  vec2 p = xz * 1.15;
+  float t = uTime * 1.1;
+  float w1 = sin(p.x * 2.1 + p.y * 1.4 + t) * cos(p.y * 2.3 - p.x * 1.2 - t * 0.85);
+  float w2 = sin(p.x * 3.4 - p.y * 2.7 - t * 1.2) * cos(p.y * 3.1 + p.x * 2.5 + t * 0.95);
+  float c = abs(w1 + w2) * 0.5;
+  return pow(smoothstep(0.15, 0.95, 1.0 - c), 3.0);
+}
+
 // Amanatides-Woo 3D Voxel DDA traversal in grid space
 bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitCell, out vec3 hitNormal, out vec3 hitAlbedo) {
   hitT = 0.0;
@@ -368,6 +380,11 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo, out float sunVis) {
     if (sunNd > 0.0) {
       radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
     }
+    // Under the surface the waves focus the same sunlight onto the floor as a
+    // moving net, and that net is bright on the sand regardless of its normal.
+    if (uWaterOn > 0.5 && p.y < uWaterY) {
+      radiance += uLightColor * waterCaustics(p.xz) * 0.65 * visible;
+    }
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
     for (int k = 0; k < TORCH_COUNT; k++) {
@@ -428,10 +445,18 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk) {
   float vis = ndl > 0.0 ? softShadow(p, n, uLightDir, sunSoftness(), 80.0) : 0.0;
   if (vis > 0.0) {
     c += albedo * uLightColor * (ndl / PI) * vis * waterAttenuation(p, uLightDir);
+    if (uWaterOn > 0.5 && p.y < uWaterY) {
+      c += uLightColor * waterCaustics(p.xz) * 0.65 * vis;
+    }
   }
   return c;
 }
 
+// The surface splits what the eye sees: part of it reflects off the waves, part
+// refracts into the water and keeps going until it meets the floor. Marching
+// that second leg through the voxel grid is what makes the lake read as
+// transparent, and the caustics arrive with it because the floor is shaded by
+// the same sun.
 vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   bool fromAbove = rd.y < 0.0;
   vec3 wn = normalize(normal);
@@ -442,7 +467,34 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   float reflectance = clamp(0.22 + 0.78 * fresnel, 0.0, 1.0);
 
   vec3 reflected = secondaryRadiance(p + n * SHADOW_EPSILON, reflect(rd, n), false);
-  vec3 col = reflected * reflectance + uWaterAmbient * (1.0 - reflectance);
+
+  // refract() returns a zero vector past the critical angle, so mirror there
+  // instead of marching a degenerate ray.
+  vec3 refracted = refract(rd, n, eta);
+  if (dot(refracted, refracted) < 1e-8) refracted = reflect(rd, n);
+
+  // Only the leg that stays inside the water loses light to absorption. Seen
+  // from below, the transmitted ray leaves the lake, so its path is air.
+  float waterPath = fromAbove ? 1.0 : 0.0;
+  vec3 through = uWaterAmbient;
+  float hitT; ivec3 cell; vec3 bn; vec3 ba;
+  vec3 entry = p - n * SHADOW_EPSILON;
+  if (dda(entry - uGridOrigin, refracted, 60.0, hitT, cell, bn, ba)) {
+    vec3 bp = entry + refracted * hitT;
+    vec3 att = exp(-uWaterAbsorb * hitT * waterPath);
+    float ndl = max(dot(bn, uLightDir), 0.0);
+    float vis = ndl > 0.0 ? softShadow(bp, bn, uLightDir, sunSoftness(), 80.0) : 0.0;
+    vec3 floor = ba * (uSkyHorizon + uSkyZenith) * 0.5 * 0.6;
+    if (vis > 0.0) {
+      floor += ba * uLightColor * (ndl / PI) * vis;
+      if (uWaterOn > 0.5 && bp.y < uWaterY) {
+        floor += uLightColor * waterCaustics(bp.xz) * 0.65 * vis;
+      }
+    }
+    through = floor * att + uWaterAmbient * (1.0 - att) * 0.5;
+  }
+
+  vec3 col = reflected * reflectance + through * (1.0 - reflectance);
 
   if (fromAbove) {
     vec3 hv = normalize(uLightDir - rd);
@@ -453,6 +505,47 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
     }
   }
   return col;
+}
+
+// True volumetric in-scatter. The march walks the primary ray and asks, at each
+// sample, whether the sun has a clear line to that point, so the shafts are cut
+// by the canopy exactly where the leaves block the disc. The phase function
+// pushes the glow toward the sun without needing any sampling: the jitter is a
+// fixed per-pixel offset, not something that moves with time, because a
+// temporally changing volume would shimmer and stop matching the settled frame.
+vec3 volumetricSunShafts(vec3 ro, vec3 rd, float maxDist) {
+  if (uLightDir.y <= 0.02 || dot(uLightColor, vec3(1.0)) <= 0.01) return vec3(0.0);
+  float marchDist = min(maxDist, 45.0);
+  if (marchDist < 0.5) return vec3(0.0);
+
+  float cosTheta = dot(rd, uLightDir);
+  float g = 0.72;
+  float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.04), 1.5));
+  phase = clamp(phase, 0.2, 2.8);
+
+  const int STEPS = 16;
+  float stepSize = marchDist / float(STEPS);
+  float t = stepSize * hash21(gl_FragCoord.xy);
+
+  float litAccum = 0.0;
+  float shaftT;
+  ivec3 shaftCell;
+  vec3 shaftNormal;
+  vec3 shaftAlbedo;
+  for (int i = 0; i < STEPS; i++) {
+    vec3 samplePos = ro + rd * t;
+    // In-scatter only exists in air; underwater the light is handled by the
+    // caustics and the absorption term instead.
+    if (!(uWaterOn > 0.5 && samplePos.y < uWaterY)) {
+      if (!dda(samplePos - uGridOrigin, uLightDir, 120.0, shaftT, shaftCell, shaftNormal, shaftAlbedo)) {
+        litAccum += 1.0;
+      }
+    }
+    t += stepSize;
+  }
+
+  float density = (litAccum / float(STEPS)) * (marchDist / 45.0);
+  return uLightColor * phase * density * 0.35;
 }
 
 void main() {
@@ -473,6 +566,13 @@ void main() {
     vec3 p = uCamPos + dir * primaryT;
     float sunVis = 1.0;
     radiance = rayDirect(p, hit.normal, hit.albedo, sunVis) + rayIndirect(p, hit.normal, hit.albedo, sunVis);
+  }
+
+  // The volume fills only the air the primary ray really crossed. A ray that
+  // ends in the sky adds none of it, so the background keeps the brightness it
+  // had before this pass existed.
+  if (hit.kind == 1 || hit.kind == 2) {
+    radiance += volumetricSunShafts(uCamPos, dir, primaryT);
   }
 
   if (submerged) {
@@ -648,9 +748,10 @@ vec3 brightPass(vec2 uv) {
 }
 
 vec3 rayBright(vec2 uv) {
-  vec3 c = texture(uPT, uv).rgb;
-  float b = smoothstep(0.45, 0.92, luma(c));
-  return c * b;
+  vec3 c = sampleSource(uv);
+  float b = smoothstep(0.88, 1.04, luma(c));
+  float sunFalloff = 1.0 - smoothstep(0.08, 0.55, length(uv - uSunScreen));
+  return c * b * (0.35 + 0.65 * sunFalloff);
 }
 
 void main() {
@@ -711,25 +812,15 @@ void main() {
 
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
-  // The march above is the accepted look and stays exactly as it is. Only its
-  // weight changes: sky pixels (depth 1.0) get a small share so pushing uGodrays
-  // can no longer clip them to white and swallow the sun disc, while geometry
-  // keeps a stronger one.
-  float gdepth = texture(uGBuffer, vUv).b;
-  float onGeometry = 1.0 - step(0.998, gdepth);
-  float skyRayWeight = mix(0.35, 1.35, onGeometry);
-  col += rays * skyRayWeight * uGodrays;
-  vec2 toSun = vUv - uSunScreen;
-  float shaftDist = length(toSun * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0));
-  float reach = 1.0 - smoothstep(0.05, 0.7, shaftDist);
-  float shafts = smoothstep(
-      0.45,
-      0.95,
-      0.5 + 0.5 * sin(atan(toSun.y, toSun.x) * 11.0 + shaftDist * 8.0)
-  );
-  // Shafts only, without the march again: adding rays here too doubled the ground
-  // brightness and turned the lit area into glare.
-  col += vec3(1.0, 0.85, 0.6) * shafts * reach * 0.22 * onGeometry * uGodrays * uSunVisible;
+
+  // The screen-space shaft layer is gone: the ray pass scatters real volume now,
+  // so this march only carries the glow around the disc. Weighting it down next
+  // to the sun and up further away is what keeps the disc round instead of a
+  // white blob.
+  float sunDist = length((vUv - uSunScreen) * vec2(aspect, 1.0));
+  float centerDamp = smoothstep(0.03, 0.25, sunDist);
+  col += rays * mix(0.45, 1.85, centerDamp) * uGodrays;
+
   col += flare * uFlare;
 
   // Roll the top of the range off instead of letting it clip, so the sun disc keeps

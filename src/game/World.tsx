@@ -679,9 +679,7 @@ export function World() {
     if (sun.current) {
       // The shadow frustum is a box around the light's target, so both have to sit
       // on the player; otherwise the lit area stays parked at the world origin.
-      sun.current.position
-        .copy(camera.position)
-        .addScaledVector(lightDir, g.shadowDistance + 40);
+      sun.current.position.copy(camera.position).addScaledVector(lightDir, g.shadowDistance + 40);
       sun.current.target.position.copy(camera.position);
       sun.current.target.updateMatrixWorld();
       const sunCol = new THREE.Color(
@@ -843,32 +841,32 @@ export function World() {
           <planeGeometry args={[WATER_SPAN, WATER_SPAN, s.waterSegments, s.waterSegments]} />
           {rasterLook ? (
             <MeshReflectorMaterial
-              mirror={Math.min(s.reflection, 0.6)}
+              mirror={Math.min((0.65 * s.reflection) / 1.4, 1)}
               resolution={preview ? Math.min(s.waterResolution, 256) : s.waterResolution}
               blur={preview ? [24, 10] : [48, 18]}
               mixBlur={0.3}
-              mixStrength={Math.min(s.reflection * 0.8, 1.2)}
-              depthScale={0.22}
+              mixStrength={(0.75 * s.reflection) / 1.4}
+              depthScale={0.8}
               minDepthThreshold={0.2}
               maxDepthThreshold={1.1}
-              roughness={0.08 + s.waterOpacity * 0.14}
+              roughness={0.03}
               metalness={0.2}
               normalMap={waterMaps.normal.texture}
               normalScale={waterNormalScale}
               distortionMap={waterMaps.distortion.texture}
               distortion={0.02}
-              color={s.waterColor}
-              transparent
-              opacity={s.waterOpacity}
+              color="#7cd4e8"
+              transparent={true}
+              opacity={Math.min(s.waterOpacity, 0.45)}
             />
           ) : (
             <meshPhysicalMaterial
-              color={s.waterColor}
-              roughness={THREE.MathUtils.clamp(
-                0.32 - s.reflection * 0.12 + (1 - s.waterOpacity) * 0.15,
-                0.035,
-                0.8,
-              )}
+              color="#7cd4e8"
+              transparent={true}
+              opacity={0.38}
+              transmission={0.92}
+              ior={1.333}
+              roughness={0.03}
               metalness={0.02}
               clearcoat={THREE.MathUtils.clamp(0.35 + s.reflection * 0.35, 0, 1)}
               clearcoatRoughness={THREE.MathUtils.clamp(

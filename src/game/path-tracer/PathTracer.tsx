@@ -31,7 +31,7 @@ const SUN_ANGULAR_RADIUS = 0.02;
 const TORCH_OFF = -1000;
 // The water absorption coefficient is per world unit; at full strength a few units
 // of depth already cut the light to ~0, which made everything seen underwater black.
-const WATER_ABSORB_SCALE = 0.06;
+const WATER_ABSORB_SCALE = 0.015;
 const TORCH_COLOR = new THREE.Color(1, 0.45, 0.16);
 const QUAD_VERTICES = new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]);
 
