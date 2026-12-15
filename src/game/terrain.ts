@@ -193,9 +193,11 @@ export const chunkRange = (min: number, span: number) => {
   return [first, last] as const;
 };
 
-// The window is anchored to a multiple of the chunk size, so it only moves when
-// the player crosses a chunk boundary.
-export const windowOrigin = (world: number) => chunkIndex(world) * CHUNK - WINDOW / 2;
+// The window is anchored to the middle of a chunk, so it only moves when the
+// player crosses a chunk boundary but still stays within half a chunk of centred.
+// Anchoring on the chunk's first coordinate instead would leave the player 12 units
+// off, and the terrain ahead of them would run out sooner than the terrain behind.
+export const windowOrigin = (world: number) => chunkIndex(world) * CHUNK + CHUNK / 2 - WINDOW / 2;
 
 export function sunDirection(time: number) {
   const angle = ((time - 6) / 24) * Math.PI * 2;

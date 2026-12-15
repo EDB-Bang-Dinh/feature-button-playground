@@ -11,12 +11,7 @@ import {
   sunDirection,
   windowOrigin,
 } from "../terrain";
-import {
-  VOXEL_GRID,
-  buildVoxelDistanceField,
-  buildVoxelWindow,
-  gridOrigin,
-} from "./voxel-volume";
+import { VOXEL_GRID, buildVoxelDistanceField, buildVoxelWindow, gridOrigin } from "./voxel-volume";
 import type { WindowReply, WindowRequest } from "./voxel-worker";
 import {
   DISPLAY_FRAGMENT,
@@ -196,6 +191,7 @@ class VoxelRayTracer {
 
   private readonly postUniforms = {
     uPT: { value: null as THREE.Texture | null },
+    uGBuffer: { value: null as THREE.Texture | null },
     uResolution: { value: new THREE.Vector2(1, 1) },
     uSunScreen: { value: new THREE.Vector2(0.5, 0.5) },
     uSunVisible: { value: 0 },
@@ -270,7 +266,10 @@ class VoxelRayTracer {
     this.originX = reply.originX;
     this.originZ = reply.originZ;
     this.traceUniforms.uGridOrigin.value.copy(gridOrigin(reply.originX, reply.originZ));
-    this.traceUniforms.uWaterCenter.value.set(reply.originX + WINDOW / 2, reply.originZ + WINDOW / 2);
+    this.traceUniforms.uWaterCenter.value.set(
+      reply.originX + WINDOW / 2,
+      reply.originZ + WINDOW / 2,
+    );
     this.applyTorches(reply.torches);
   }
 
@@ -294,7 +293,8 @@ class VoxelRayTracer {
     const wantedX = windowOrigin(camera.position.x);
     const wantedZ = windowOrigin(camera.position.z);
     if (wantedX === this.originX && wantedZ === this.originZ) return;
-    if (this.pendingId === this.requestSeq) return;
+    // One request in flight; 0 means the previous window already landed.
+    if (this.pendingId !== 0) return;
     const id = ++this.requestSeq;
     this.pendingId = id;
     const request: WindowRequest = { id, originX: wantedX, originZ: wantedZ };
@@ -492,6 +492,7 @@ class VoxelRayTracer {
     this.sunWorld.project(camera);
     const pu = this.postUniforms;
     pu.uPT.value = source;
+    pu.uGBuffer.value = this.gbuffer?.texture ?? null;
     pu.uResolution.value.set(cssWidth, cssHeight);
     pu.uSunScreen.value.set(this.sunWorld.x * 0.5 + 0.5, this.sunWorld.y * 0.5 + 0.5);
     pu.uSunVisible.value = inFront && sunDir.y > -0.05 ? 1 : 0;

@@ -623,6 +623,7 @@ void main() {
 export const POST_FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D uPT;
+uniform sampler2D uGBuffer;
 uniform vec2 uResolution;
 uniform vec2 uSunScreen;
 uniform float uSunVisible;
@@ -711,6 +712,25 @@ void main() {
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
   col += rays * 1.6 * uGodrays;
+  // The march above is the accepted look and stays exactly as it is. This extra
+  // layer is gated by the guide buffer's depth, so it lands only where the ray
+  // actually hit geometry: the sky keeps the brightness it has, and the beams read
+  // as shafts falling onto the ground and the trees.
+  float gdepth = texture(uGBuffer, vUv).b;
+  float onGeometry = 1.0 - step(0.998, gdepth);
+  vec2 toSun = vUv - uSunScreen;
+  float shaftDist = length(toSun * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0));
+  float reach = 1.0 - smoothstep(0.05, 0.7, shaftDist);
+  float shafts = smoothstep(
+      0.45,
+      0.95,
+      0.5 + 0.5 * sin(atan(toSun.y, toSun.x) * 11.0 + shaftDist * 8.0)
+  );
+  col +=
+      (rays * 0.7 + vec3(1.0, 0.85, 0.6) * shafts * reach * 0.18) *
+      onGeometry *
+      uGodrays *
+      uSunVisible;
   col += flare * uFlare;
 
   col = clamp(col, vec3(0.0), vec3(1.0));

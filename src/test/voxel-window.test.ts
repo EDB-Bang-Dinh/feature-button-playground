@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WINDOW_Y_BELOW, columnVoxels } from "../game/terrain";
+import { CHUNK, WINDOW, WINDOW_Y_BELOW, columnVoxels, windowOrigin } from "../game/terrain";
 import { VOXEL_GRID, buildVoxelWindow, gridOrigin } from "../game/path-tracer/voxel-volume";
 
 const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
@@ -51,5 +51,22 @@ describe("buildVoxelWindow", () => {
           checked++;
         }
     expect(checked).toBeGreaterThan(1000);
+  });
+});
+
+describe("windowOrigin", () => {
+  it("steps by whole chunks and keeps the player near the centre", () => {
+    let last = windowOrigin(-60);
+    for (let x = -60; x <= 60; x += 0.5) {
+      const origin = windowOrigin(x);
+      // The window has to contain the player with the same margin on both sides,
+      // otherwise the terrain in front runs out before the window is re-centred.
+      const centre = origin + WINDOW / 2;
+      expect(Math.abs(x - centre)).toBeLessThanOrEqual(CHUNK / 2);
+      expect(x).toBeGreaterThanOrEqual(origin);
+      expect(x).toBeLessThan(origin + WINDOW);
+      if (origin !== last) expect(Math.abs(origin - last)).toBe(CHUNK);
+      last = origin;
+    }
   });
 });
