@@ -108,7 +108,7 @@ float waterCaustics(vec2 xz) {
   float w1 = sin(p.x * 2.1 + p.y * 1.4 + t) * cos(p.y * 2.3 - p.x * 1.2 - t * 0.85);
   float w2 = sin(p.x * 3.4 - p.y * 2.7 - t * 1.2) * cos(p.y * 3.1 + p.x * 2.5 + t * 0.95);
   float c = abs(w1 + w2) * 0.5;
-  return pow(smoothstep(0.15, 0.95, 1.0 - c), 3.0);
+  return pow(smoothstep(0.35, 0.98, 1.0 - c), 4.0) * 0.25;
 }
 
 // Amanatides-Woo 3D Voxel DDA traversal in grid space
@@ -306,24 +306,44 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float band = pow(1.0 - up, 7.0);
   c += vec3(1.0, 0.5, 0.3) * band * (0.25 + 0.9 * toSun) * uDayFactor;
   float sd = max(dot(d, uLightDir), 0.0);
-  c += uLightColor * (0.25 * pow(sd, 10.0) + (withDisk ? 1.5 * pow(sd, 350.0) : 0.0));
-  if (withDisk) c += uLightColor * smoothstep(0.99985, 0.99995, sd) * 8.0;
+  c += uLightColor * 0.25 * pow(sd, 10.0);
+  // The disc is measured as an angle, not as a dot product, because a dot-product
+  // threshold stretches the same circle into a band across the wide axis.
+  // uLightDir is mirrored after sunset so the moon still lights from above, so the
+  // disc follows the day factor rather than the light direction — otherwise a warm
+  // sun appears where the moon is.
+  float sunFactor = clamp(uDayFactor * 2.0, 0.0, 1.0);
+  if (withDisk && sunFactor > 0.0) {
+    vec3 sunVec = d - uLightDir;
+    sunVec.y *= 1.15;
+    float angDist = length(sunVec);
+    float sunDisc = 1.0 - smoothstep(0.022, 0.028, angDist);
+    float innerHalo = exp(-angDist * 28.0) * 0.65;
+    c += vec3(2.8, 2.45, 1.85) * sunDisc * sunFactor;
+    c += uLightColor * innerHalo * sunFactor;
+  }
   float night = 1.0 - uDayFactor;
   if (night > 0.05) {
     vec2 sc = d.xz / max(d.y, 0.08) * 90.0;
     float h = hash21(floor(sc));
     c += vec3(smoothstep(0.986, 1.0, h)) * night * smoothstep(0.1, 0.5, up) * 0.8;
   }
-  if (d.y > 0.03) {
+  if (d.y > 0.02) {
     float t = (CLOUD_HEIGHT - uCamPos.y) / d.y;
-    vec2 cp = (uCamPos.xz + d.xz * t) * CLOUD_SCALE + vec2(uTime * 0.01, uTime * 0.004);
-    float cover = smoothstep(0.48, 0.72, fbm2(cp));
-    float rim = smoothstep(0.48, 0.72, fbm2(cp + sunAz.xz * 0.12));
-    vec3 shade = mix(vec3(0.34, 0.32, 0.46), vec3(0.6, 0.5, 0.6), uDayFactor);
-    vec3 lit = vec3(1.0, 0.82, 0.66) * (0.5 + 0.9 * uDayFactor);
-    vec3 cloudCol = mix(shade, lit, clamp(rim + 0.3 * toSun, 0.0, 1.0));
-    float fade = smoothstep(0.03, 0.16, d.y);
-    c = mix(c, cloudCol, cover * fade * 0.92);
+    vec2 baseUv =
+      (uCamPos.xz + d.xz * t) * (CLOUD_SCALE * 1.35) + vec2(uTime * 0.012, uTime * 0.005);
+    float n1 = fbm2(baseUv);
+    float n2 = fbm2(baseUv + sunAz.xz * 0.045 + vec2(0.02));
+    float density = smoothstep(0.42, 0.76, n1);
+    if (density > 0.001) {
+      float thickness = clamp((n1 - n2) * 5.5 + 0.45, 0.0, 1.0);
+      vec3 cloudDark = mix(vec3(0.22, 0.25, 0.36), vec3(0.42, 0.48, 0.62), uDayFactor);
+      vec3 cloudBright = mix(vec3(0.55, 0.45, 0.55), vec3(1.15, 1.08, 0.98), uDayFactor);
+      float silverLining = pow(toSun, 4.0) * (1.0 - density * 0.6) * 0.65;
+      vec3 cloudCol = mix(cloudDark, cloudBright, thickness) + uLightColor * silverLining;
+      float horizonFade = smoothstep(0.02, 0.14, d.y);
+      c = mix(c, cloudCol, density * horizonFade * 0.96);
+    }
   }
   return c;
 }
@@ -381,10 +401,11 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo, out float sunVis) {
       radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
     }
     // Under the surface the waves focus the same sunlight onto the floor as a
-    // moving net, and that net is bright on the sand regardless of its normal.
-    if (uWaterOn > 0.5 && p.y < uWaterY) {
-      radiance += uLightColor * waterCaustics(p.xz) * 0.65 * visible;
-    }
+    // moving net. Kept faint: a strong net floods the whole column and the water
+    // reads as milk instead of as water.
+    float caustics =
+        (uWaterOn > 0.5 && p.y < uWaterY) ? waterCaustics(p.xz) * 0.18 * visible : 0.0;
+    radiance += uLightColor * caustics;
   }
   if (dot(uTorchColor, vec3(1.0)) > 0.0) {
     for (int k = 0; k < TORCH_COUNT; k++) {
@@ -445,9 +466,8 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk) {
   float vis = ndl > 0.0 ? softShadow(p, n, uLightDir, sunSoftness(), 80.0) : 0.0;
   if (vis > 0.0) {
     c += albedo * uLightColor * (ndl / PI) * vis * waterAttenuation(p, uLightDir);
-    if (uWaterOn > 0.5 && p.y < uWaterY) {
-      c += uLightColor * waterCaustics(p.xz) * 0.65 * vis;
-    }
+    float caustics = (uWaterOn > 0.5 && p.y < uWaterY) ? waterCaustics(p.xz) * 0.18 * vis : 0.0;
+    c += uLightColor * caustics;
   }
   return c;
 }
@@ -464,7 +484,9 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   float eta = fromAbove ? 1.0 / 1.333 : 1.333;
   float cosI = abs(dot(rd, n));
   float fresnel = fresnelDielectric(cosI, eta);
-  float reflectance = clamp(0.22 + 0.78 * fresnel, 0.0, 1.0);
+  // A shallow reflectance floor is what kept the surface opaque: anything above
+  // ~0.22 mixes so much sky into the view that the water reads as milk.
+  float reflectance = clamp(0.02 + 0.55 * fresnel, 0.0, 0.65);
 
   vec3 reflected = secondaryRadiance(p + n * SHADOW_EPSILON, reflect(rd, n), false);
 
@@ -476,22 +498,24 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   // Only the leg that stays inside the water loses light to absorption. Seen
   // from below, the transmitted ray leaves the lake, so its path is air.
   float waterPath = fromAbove ? 1.0 : 0.0;
-  vec3 through = uWaterAmbient;
+  vec3 deep = uWaterAmbient * vec3(0.35, 0.65, 0.85);
+  vec3 through = deep;
   float hitT; ivec3 cell; vec3 bn; vec3 ba;
   vec3 entry = p - n * SHADOW_EPSILON;
   if (dda(entry - uGridOrigin, refracted, 60.0, hitT, cell, bn, ba)) {
     vec3 bp = entry + refracted * hitT;
-    vec3 att = exp(-uWaterAbsorb * hitT * waterPath);
     float ndl = max(dot(bn, uLightDir), 0.0);
     float vis = ndl > 0.0 ? softShadow(bp, bn, uLightDir, sunSoftness(), 80.0) : 0.0;
-    vec3 floor = ba * (uSkyHorizon + uSkyZenith) * 0.5 * 0.6;
+    vec3 bottomCol = ba * (uSkyHorizon + uSkyZenith) * 0.5 * 0.6;
     if (vis > 0.0) {
-      floor += ba * uLightColor * (ndl / PI) * vis;
+      bottomCol += ba * uLightColor * (ndl / PI) * vis;
       if (uWaterOn > 0.5 && bp.y < uWaterY) {
-        floor += uLightColor * waterCaustics(bp.xz) * 0.65 * vis;
+        bottomCol += uLightColor * waterCaustics(bp.xz) * 0.18 * vis;
       }
     }
-    through = floor * att + uWaterAmbient * (1.0 - att) * 0.5;
+    // The column dims and tints the floor by itself. No ambient fill is added on
+    // top: that flat term was the milky cast.
+    through = bottomCol * vec3(0.45, 0.78, 0.88) * exp(-uWaterAbsorb * 1.2 * hitT * waterPath);
   }
 
   vec3 col = reflected * reflectance + through * (1.0 - reflectance);
@@ -509,10 +533,11 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
 
 // True volumetric in-scatter. The march walks the primary ray and asks, at each
 // sample, whether the sun has a clear line to that point, so the shafts are cut
-// by the canopy exactly where the leaves block the disc. The phase function
-// pushes the glow toward the sun without needing any sampling: the jitter is a
-// fixed per-pixel offset, not something that moves with time, because a
-// temporally changing volume would shimmer and stop matching the settled frame.
+// by the canopy exactly where the leaves block the disc.
+//
+// No per-pixel offset: jittering the start of the march makes neighbouring pixels
+// land on different sides of a leaf edge, and the ground turns into dark stripes.
+// Sampling the middle of each slice instead keeps the volume smooth.
 vec3 volumetricSunShafts(vec3 ro, vec3 rd, float maxDist) {
   if (uLightDir.y <= 0.02 || dot(uLightColor, vec3(1.0)) <= 0.01) return vec3(0.0);
   float marchDist = min(maxDist, 45.0);
@@ -523,9 +548,9 @@ vec3 volumetricSunShafts(vec3 ro, vec3 rd, float maxDist) {
   float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.04), 1.5));
   phase = clamp(phase, 0.2, 2.8);
 
-  const int STEPS = 16;
+  const int STEPS = 24;
   float stepSize = marchDist / float(STEPS);
-  float t = stepSize * hash21(gl_FragCoord.xy);
+  float t = stepSize * 0.5;
 
   float litAccum = 0.0;
   float shaftT;
@@ -545,7 +570,7 @@ vec3 volumetricSunShafts(vec3 ro, vec3 rd, float maxDist) {
   }
 
   float density = (litAccum / float(STEPS)) * (marchDist / 45.0);
-  return uLightColor * phase * density * 0.35;
+  return uLightColor * phase * density * 0.24;
 }
 
 void main() {
@@ -749,7 +774,7 @@ vec3 brightPass(vec2 uv) {
 
 vec3 rayBright(vec2 uv) {
   vec3 c = sampleSource(uv);
-  float b = smoothstep(0.88, 1.04, luma(c));
+  float b = smoothstep(0.76, 0.96, luma(c));
   float sunFalloff = 1.0 - smoothstep(0.08, 0.55, length(uv - uSunScreen));
   return c * b * (0.35 + 0.65 * sunFalloff);
 }
@@ -819,7 +844,7 @@ void main() {
   // white blob.
   float sunDist = length((vUv - uSunScreen) * vec2(aspect, 1.0));
   float centerDamp = smoothstep(0.03, 0.25, sunDist);
-  col += rays * mix(0.45, 1.85, centerDamp) * uGodrays;
+  col += rays * mix(0.25, 2.6, centerDamp) * uGodrays;
 
   col += flare * uFlare;
 
