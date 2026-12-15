@@ -711,13 +711,14 @@ void main() {
 
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
-  col += rays * 1.6 * uGodrays;
-  // The march above is the accepted look and stays exactly as it is. This extra
-  // layer is gated by the guide buffer's depth, so it lands only where the ray
-  // actually hit geometry: the sky keeps the brightness it has, and the beams read
-  // as shafts falling onto the ground and the trees.
+  // The march above is the accepted look and stays exactly as it is. Only its
+  // weight changes: sky pixels (depth 1.0) get a small share so pushing uGodrays
+  // can no longer clip them to white and swallow the sun disc, while geometry
+  // keeps a stronger one.
   float gdepth = texture(uGBuffer, vUv).b;
   float onGeometry = 1.0 - step(0.998, gdepth);
+  float skyRayWeight = mix(0.35, 1.35, onGeometry);
+  col += rays * skyRayWeight * uGodrays;
   vec2 toSun = vUv - uSunScreen;
   float shaftDist = length(toSun * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0));
   float reach = 1.0 - smoothstep(0.05, 0.7, shaftDist);
@@ -726,13 +727,14 @@ void main() {
       0.95,
       0.5 + 0.5 * sin(atan(toSun.y, toSun.x) * 11.0 + shaftDist * 8.0)
   );
-  col +=
-      (rays * 0.7 + vec3(1.0, 0.85, 0.6) * shafts * reach * 0.18) *
-      onGeometry *
-      uGodrays *
-      uSunVisible;
+  // Shafts only, without the march again: adding rays here too doubled the ground
+  // brightness and turned the lit area into glare.
+  col += vec3(1.0, 0.85, 0.6) * shafts * reach * 0.22 * onGeometry * uGodrays * uSunVisible;
   col += flare * uFlare;
 
+  // Roll the top of the range off instead of letting it clip, so the sun disc keeps
+  // its shape and hue at high uGodrays.
+  col = col / (1.0 + max(vec3(0.0), col - 0.85) * 0.65);
   col = clamp(col, vec3(0.0), vec3(1.0));
   fragColor = vec4(col, 1.0);
 }
