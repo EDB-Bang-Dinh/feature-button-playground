@@ -350,18 +350,18 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float sd = max(dot(d, uLightDir), 0.0);
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
   if (uDayFactor > 0.04) {
-    // Continuous decay measured from the angle off the sun rather than powers of the
-    // dot product: two exponentials, one wide and one tight, sum into a single
-    // luminous body, so there is no boundary where the glow stops and the disc starts.
     float ang = max(1.0 - sd, 0.0);
-    float softScatter = exp(-ang * 35.0) * 0.16 + exp(-ang * 220.0) * 0.42;
-    c += vec3(1.0, 0.82, 0.54) * softScatter * sunFactor;
-
+    // Pure exponentials over the angle off the sun, with no smoothstep anywhere: a
+    // ramp has an end, and the eye reads that end as a line hugging the disc. Three
+    // nested widths — haze, glow, core — add into one curve that is smooth at every
+    // radius, so the sun dissolves into the sky instead of being outlined by it.
+    float outerScatter = exp(-ang * 32.0) * 0.14;
+    float midScatter = exp(-ang * 180.0) * 0.45;
+    float sunCore = exp(-ang * 1600.0) * 5.5;
+    c += vec3(1.0, 0.80, 0.50) * outerScatter * sunFactor;
+    c += vec3(1.0, 0.88, 0.65) * midScatter * sunFactor;
     if (withDisk && uDayFactor > 0.2) {
-      // The ramp is deliberately wide: a narrow one leaves the edge of the disc
-      // readable as a circle stamped onto the glow.
-      float softSunCore = smoothstep(0.9975, 0.99945, sd);
-      c += vec3(3.6, 3.0, 2.0) * softSunCore * sunFactor * (1.0 - cloudMask * 0.35);
+      c += vec3(1.0, 0.94, 0.82) * sunCore * sunFactor * (1.0 - cloudMask * 0.35);
     }
   }
   return c;
