@@ -215,11 +215,11 @@ float sunSoftness() {
 // a wide cone and is shadowed, one that passes far away stays lit; stepping by a
 // fraction of that clearance keeps the march short.
 float softShadow(vec3 origin, vec3 normal, vec3 dir, float coneAngle, float maxDistance) {
-  vec3 ro = origin + normal * 0.08;
+  vec3 ro = origin + normal * 0.06;
   float res = 1.0;
-  float t = 0.25;
-  float k = clamp(0.035 / max(coneAngle, 0.005), 4.0, 18.0);
-  for (int i = 0; i < 36; i++) {
+  float t = 0.15;
+  float k = clamp(0.08 / max(coneAngle, 0.005), 10.0, 28.0);
+  for (int i = 0; i < 48; i++) {
     if (t > maxDistance) break;
     vec3 p = ro + dir * t;
     vec3 g = p - uGridOrigin;
@@ -227,9 +227,9 @@ float softShadow(vec3 origin, vec3 normal, vec3 dir, float coneAngle, float maxD
       break;
     }
     float dist = texture(uDist, (g + 0.5) / vec3(GRID)).r * 24.0;
-    if (dist < 0.08) return 0.0;
+    if (dist < 0.05) return 0.0;
     res = min(res, k * dist / t);
-    t += clamp(dist * 0.75, 0.2, 2.5);
+    t += clamp(dist * 0.6, 0.15, 1.8);
   }
   return clamp(res, 0.0, 1.0);
 }
@@ -289,7 +289,7 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   vec3 dAz = normalize(vec3(d.x, 0.0, d.z) + vec3(1e-4));
   float toSun = max(dot(dAz, sunAz), 0.0);
   float band = pow(1.0 - up, 7.0);
-  c += vec3(1.0, 0.5, 0.3) * band * (0.25 + 0.9 * toSun) * uDayFactor;
+  c += vec3(1.0, 0.5, 0.3) * band * (0.12 + 0.45 * toSun) * uDayFactor;
   float night = 1.0 - uDayFactor;
   if (night > 0.05) {
     vec2 sc = d.xz / max(d.y, 0.08) * 90.0;
@@ -311,7 +311,7 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
       vec3 cloudBright = mix(vec3(0.55, 0.45, 0.55), vec3(1.05, 1.02, 0.96), uDayFactor);
       vec3 cloudCol = mix(cloudDark, cloudBright, thickness);
       float horizonFade = smoothstep(0.02, 0.15, d.y);
-      cloudMask = density * horizonFade * 0.92;
+      cloudMask = density * horizonFade * 0.88;
       c = mix(c, cloudCol, cloudMask);
     }
   }
@@ -326,10 +326,10 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float sd = max(dot(d, uLightDir), 0.0);
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
   if (sunFactor > 0.0) {
-    c += uLightColor * (0.06 * pow(sd, 32.0) + 0.25 * pow(sd, 256.0)) * sunFactor;
+    c += uLightColor * (0.03 * pow(sd, 32.0) + 0.12 * pow(sd, 128.0)) * sunFactor;
     if (withDisk && uDayFactor > 0.2) {
-      float sunDisc = smoothstep(0.999, 0.99945, sd);
-      c += vec3(5.5, 4.8, 3.6) * sunDisc * sunFactor * (1.0 - cloudMask * 0.45);
+      float sunDisc = smoothstep(0.9988, 0.99935, sd);
+      c += vec3(3.8, 3.2, 2.2) * sunDisc * sunFactor * (1.0 - cloudMask * 0.45);
     }
   }
   return c;
@@ -417,12 +417,12 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
     // The field measures the clearance to the nearest solid surface, so zero
     // means the point sits on a surface.
     float d = texture(uDist, clamp(g / vec3(GRID), 0.0, 1.0)).r;
-    ao = clamp(d * 0.2 + 0.5, 0.25, 1.0);
+    ao = clamp(d * 0.15 + 0.35, 0.2, 1.0);
   }
   // Sky occlusion: a point the sun cannot reach also sees less of the sky, so
   // the ambient falls off inside a shadow instead of filling it in.
   float skyOcc = mix(0.35, 1.0, sunVis);
-  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5 * ao * skyOcc;
+  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.22 * ao * skyOcc;
 
   // One indirect bounce per sample: a cosine-ish direction over the hemisphere.
   // The directions are fixed, so neighbouring pixels get the same estimate and
@@ -447,7 +447,7 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk) {
   vec3 p = ro + rd * hit.t;
   vec3 n = hit.normal;
   vec3 albedo = hit.albedo;
-  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.5;
+  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.22;
   vec3 c = albedo * bounce * 0.6;
   float ndl = max(dot(n, uLightDir), 0.0);
   float vis = ndl > 0.0 ? softShadow(p, n, uLightDir, sunSoftness(), 80.0) : 0.0;
@@ -706,7 +706,7 @@ vec3 sampleSource(vec2 uv) {
 
 vec3 brightPass(vec2 uv) {
   vec3 c = sampleSource(uv);
-  float b = smoothstep(0.85, 1.05, luma(c));
+  float b = smoothstep(0.92, 1.15, luma(c));
   return c * b;
 }
 
@@ -765,25 +765,19 @@ void main() {
       float size = 0.02 + 0.015 * float(i);
       int m = i - (i / 3) * 3;
       vec3 col = m == 0 ? vec3(1.0, 0.55, 0.3) : (m == 1 ? vec3(0.4, 0.6, 1.0) : vec3(0.7, 0.95, 0.6));
-      flare += col * (1.0 - smoothstep(0.0, size, d)) * (0.5 / (1.0 + float(i)));
+      flare += col * (1.0 - smoothstep(0.0, size, d)) * (0.18 / (1.0 + float(i)));
     }
-    float hd = length(vUv - uSunScreen);
-    flare += vec3(1.0, 0.7, 0.4) * (1.0 - smoothstep(0.0, 0.03, abs(hd - 0.045))) * 0.4;
-    vec2 sd = vUv - uSunScreen;
-    float sa = atan(sd.y, sd.x);
-    float star = pow(max(0.0, cos(sa * 6.0 + uTime * 0.2)), 24.0) * (1.0 - smoothstep(0.0, 0.12, length(sd)));
-    flare += vec3(1.0, 0.8, 0.5) * star * 0.3;
     flare *= uSunVisible;
   }
 
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
 
-  // Long gold/white shafts, damped at the disc so the sun stays a round dot
-  // instead of a white blob, and the 7-colour flare keeps its own weight.
+  // Long gold/white shafts, strongly damped over open sky so the background keeps
+  // its blue instead of washing to white; the ghosts keep their own weight.
   float sunDist = length((vUv - uSunScreen) * vec2(aspect, 1.0));
-  float centerDamp = smoothstep(0.02, 0.16, sunDist);
-  col += rays * mix(0.2, 2.4, centerDamp) * uGodrays;
+  float centerDamp = smoothstep(0.04, 0.25, sunDist);
+  col += rays * mix(0.05, 0.85, centerDamp) * uGodrays;
 
   col += flare * uFlare;
 

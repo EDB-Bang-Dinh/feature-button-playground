@@ -389,8 +389,8 @@ class VoxelRayTracer {
     const brightness = THREE.MathUtils.clamp(sunDir.y * 2 + 0.15, 0.05, 1);
     const sky = skyColor(sunDir.y, s.weather);
     const zenith = new THREE.Color(0.18, 0.34, 0.7).multiplyScalar(brightness).lerp(sky, 0.35);
-    setVec3(u.uSkyHorizon.value, sky, s.ambient);
-    setVec3(u.uSkyZenith.value, zenith, s.ambient);
+    setVec3(u.uSkyHorizon.value, sky, s.ambient * 0.65);
+    setVec3(u.uSkyZenith.value, zenith, s.ambient * 0.65);
     setVec3(
       u.uGroundColor.value,
       new THREE.Color(0.12, 0.1, 0.07),
