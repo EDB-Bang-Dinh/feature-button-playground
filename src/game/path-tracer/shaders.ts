@@ -327,7 +327,11 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float sd = max(dot(d, uLightDir), 0.0);
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
   if (uDayFactor > 0.04) {
-    c += vec3(1.0, 0.85, 0.62) * (0.03 * pow(sd, 32.0) + 0.12 * pow(sd, 128.0)) * sunFactor;
+    float wideGlow = pow(sd, 12.0) * 0.14;
+    float midGlow = pow(sd, 64.0) * 0.35;
+    float tightRim = pow(sd, 420.0) * 0.85;
+    c += vec3(1.0, 0.82, 0.55) * (wideGlow + midGlow) * sunFactor;
+    c += vec3(1.0, 0.92, 0.75) * tightRim * sunFactor;
     if (withDisk && uDayFactor > 0.2) {
       float sunDisc = smoothstep(0.9988, 0.99935, sd);
       c += vec3(3.8, 3.2, 2.2) * sunDisc * sunFactor * (1.0 - cloudMask * 0.35);
@@ -386,7 +390,7 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo, out float sunVis) {
     float visible = softShadow(p, n, uLightDir, sunSoftness(), 80.0);
     sunVis = visible;
     if (sunNd > 0.0) {
-      radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir);
+      radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir) * 1.35;
     }
     // Under the surface the waves focus the same sunlight onto the floor as a
     // moving net. Kept faint: a strong net floods the whole column and the water
@@ -423,8 +427,8 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
   }
   // Sky occlusion: a point the sun cannot reach also sees less of the sky, so
   // the ambient falls off inside a shadow instead of filling it in.
-  float skyOcc = mix(0.35, 1.0, sunVis);
-  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.22 * ao * skyOcc;
+  float skyOcc = mix(0.14, 1.0, sunVis);
+  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.26 * ao * skyOcc;
 
   // One indirect bounce per sample: a cosine-ish direction over the hemisphere.
   // The directions are fixed, so neighbouring pixels get the same estimate and
@@ -438,6 +442,7 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
     indirect += rad * albedo * 0.5;
   }
   if (count > 0) indirect /= float(count);
+  indirect *= mix(0.25, 1.15, sunVis);
   return albedo * bounce + indirect;
 }
 
@@ -717,10 +722,10 @@ vec3 brightPass(vec2 uv) {
 // beam and the shafts stretch out long between the leaves.
 vec3 rayBright(vec2 uv) {
   vec3 c = sampleSource(uv);
-  float skyMask = smoothstep(0.58, 0.82, luma(c));
+  float skyMask = smoothstep(0.45, 0.72, luma(c));
   float distToSun = length(uv - uSunScreen);
-  float sunWeight = exp(-distToSun * 4.5);
-  return vec3(1.0, 0.9, 0.72) * skyMask * sunWeight;
+  float sunWeight = exp(-distToSun * 3.6);
+  return vec3(1.0, 0.88, 0.65) * skyMask * sunWeight;
 }
 
 void main() {
@@ -778,8 +783,8 @@ void main() {
   // Long gold/white shafts, strongly damped over open sky so the background keeps
   // its blue instead of washing to white; the ghosts keep their own weight.
   float sunDist = length((vUv - uSunScreen) * vec2(aspect, 1.0));
-  float centerDamp = smoothstep(0.04, 0.25, sunDist);
-  col += rays * mix(0.05, 0.85, centerDamp) * uGodrays;
+  float centerDamp = smoothstep(0.03, 0.22, sunDist);
+  col += rays * mix(0.12, 1.75, centerDamp) * uGodrays;
 
   col += flare * uFlare;
 
