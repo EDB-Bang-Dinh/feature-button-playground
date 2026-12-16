@@ -350,14 +350,18 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float sd = max(dot(d, uLightDir), 0.0);
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
   if (uDayFactor > 0.04) {
-    float wideGlow = pow(sd, 16.0) * 0.12;
-    float midGlow = pow(sd, 96.0) * 0.45;
-    float tightRim = pow(sd, 600.0) * 1.4;
-    c += vec3(1.0, 0.82, 0.55) * (wideGlow + midGlow) * sunFactor;
-    c += vec3(1.0, 0.92, 0.75) * tightRim * sunFactor;
+    // Continuous decay measured from the angle off the sun rather than powers of the
+    // dot product: two exponentials, one wide and one tight, sum into a single
+    // luminous body, so there is no boundary where the glow stops and the disc starts.
+    float ang = max(1.0 - sd, 0.0);
+    float softScatter = exp(-ang * 35.0) * 0.16 + exp(-ang * 220.0) * 0.42;
+    c += vec3(1.0, 0.82, 0.54) * softScatter * sunFactor;
+
     if (withDisk && uDayFactor > 0.2) {
-      float sunDisc = smoothstep(0.9989, 0.99935, sd);
-      c += vec3(8.5, 7.5, 5.5) * sunDisc * sunFactor * (1.0 - cloudMask * 0.35);
+      // The ramp is deliberately wide: a narrow one leaves the edge of the disc
+      // readable as a circle stamped onto the glow.
+      float softSunCore = smoothstep(0.9975, 0.99945, sd);
+      c += vec3(3.6, 3.0, 2.0) * softSunCore * sunFactor * (1.0 - cloudMask * 0.35);
     }
   }
   return c;
