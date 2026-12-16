@@ -351,17 +351,17 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
   if (uDayFactor > 0.04) {
     float ang = max(1.0 - sd, 0.0);
-    // Pure exponentials over the angle off the sun, with no smoothstep anywhere: a
-    // ramp has an end, and the eye reads that end as a line hugging the disc. Three
-    // nested widths — haze, glow, core — add into one curve that is smooth at every
-    // radius, so the sun dissolves into the sky instead of being outlined by it.
-    float outerScatter = exp(-ang * 32.0) * 0.14;
-    float midScatter = exp(-ang * 180.0) * 0.45;
-    float sunCore = exp(-ang * 1600.0) * 5.5;
-    c += vec3(1.0, 0.80, 0.50) * outerScatter * sunFactor;
-    c += vec3(1.0, 0.88, 0.65) * midScatter * sunFactor;
+    // The wide term used to carry so much light that the tone curve clipped a huge
+    // disc to white, and the core's colour deficit turned the centre cream. The haze
+    // is now barely there, so the sky keeps its own colour, and the core is tighter
+    // and dimmer, so the clipped area shrinks instead of becoming a blob.
+    float wideScatter = exp(-ang * 18.0) * 0.035;
+    float corona = exp(-ang * 320.0) * 0.35;
+    float sunCore = exp(-ang * 2600.0) * 3.8;
+    c += vec3(1.0, 0.82, 0.55) * wideScatter * sunFactor;
+    c += vec3(1.0, 0.88, 0.68) * corona * sunFactor;
     if (withDisk && uDayFactor > 0.2) {
-      c += vec3(1.0, 0.94, 0.82) * sunCore * sunFactor * (1.0 - cloudMask * 0.35);
+      c += vec3(1.0, 0.95, 0.86) * sunCore * sunFactor * (1.0 - cloudMask * 0.35);
     }
   }
   return c;
