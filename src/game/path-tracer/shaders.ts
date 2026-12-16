@@ -320,16 +320,17 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   // uDayFactor is the true sun elevation (clamp(sunDir.y * 2 + 0.2, 0, 1)) while
   // uLightDir is mirrored after sunset so the moon still lights from above, so the
   // elevation gates are expressed through uDayFactor: sunFactor is the requested
-  // clamp(elevation * 5 + 0.5, 0, 1), and the disc keeps its own gate at
-  // elevation > 0, which is uDayFactor > 0.2. Gating on uLightDir.y instead would
-  // paint a warm sun where the moon is.
+  // clamp(elevation * 5 + 0.5, 0, 1), the outer gate elevation > -0.08 is
+  // uDayFactor > 0.04, and the disc keeps its own gate at elevation > 0, which is
+  // uDayFactor > 0.2. Gating on uLightDir.y instead would paint a warm sun where
+  // the moon is.
   float sd = max(dot(d, uLightDir), 0.0);
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
-  if (sunFactor > 0.0) {
-    c += uLightColor * (0.03 * pow(sd, 32.0) + 0.12 * pow(sd, 128.0)) * sunFactor;
+  if (uDayFactor > 0.04) {
+    c += vec3(1.0, 0.85, 0.62) * (0.03 * pow(sd, 32.0) + 0.12 * pow(sd, 128.0)) * sunFactor;
     if (withDisk && uDayFactor > 0.2) {
       float sunDisc = smoothstep(0.9988, 0.99935, sd);
-      c += vec3(3.8, 3.2, 2.2) * sunDisc * sunFactor * (1.0 - cloudMask * 0.45);
+      c += vec3(3.8, 3.2, 2.2) * sunDisc * sunFactor * (1.0 - cloudMask * 0.35);
     }
   }
   return c;
@@ -415,8 +416,9 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
   float ao = 1.0;
   if (g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0 && g.x <= float(GRID.x) && g.y <= float(GRID.y) && g.z <= float(GRID.z)) {
     // The field measures the clearance to the nearest solid surface, so zero
-    // means the point sits on a surface.
-    float d = texture(uDist, clamp(g / vec3(GRID), 0.0, 1.0)).r;
+    // means the point sits on a surface. Sampling at the texel centre and
+    // restoring world units makes the ramp read in blocks, not in grid fractions.
+    float d = texture(uDist, clamp((g + 0.5) / vec3(GRID), 0.0, 1.0)).r * 24.0;
     ao = clamp(d * 0.15 + 0.35, 0.2, 1.0);
   }
   // Sky occlusion: a point the sun cannot reach also sees less of the sky, so
@@ -448,7 +450,7 @@ vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk) {
   vec3 n = hit.normal;
   vec3 albedo = hit.albedo;
   vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.22;
-  vec3 c = albedo * bounce * 0.6;
+  vec3 c = albedo * bounce;
   float ndl = max(dot(n, uLightDir), 0.0);
   float vis = ndl > 0.0 ? softShadow(p, n, uLightDir, sunSoftness(), 80.0) : 0.0;
   if (vis > 0.0) {
