@@ -751,10 +751,10 @@ vec3 rayBright(vec2 uv) {
   vec3 c = sampleSource(uv);
   float skyMask = smoothstep(0.45, 0.72, luma(c));
   float distToSun = length(uv - uSunScreen);
-  // Gaussian in the squared screen distance rather than exponential in the distance:
-  // the falloff is what sets how far the shafts reach, and a squared curve keeps
-  // dropping smoothly instead of leaving a tail that stops on a visible edge.
-  float sunWeight = exp(-distToSun * distToSun * 14.0);
+  // A rational decay instead of a Gaussian: 1 / (1 + k d^2) has no knee and no radius
+  // where the curve "runs out", so the shafts fade continuously all the way down to
+  // the canopy instead of terminating on a circle at some screen distance.
+  float sunWeight = 1.0 / (1.0 + distToSun * distToSun * 18.0);
   return vec3(1.0, 0.88, 0.65) * skyMask * sunWeight;
 }
 
@@ -810,13 +810,12 @@ void main() {
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
 
-  // Shafts weighted by how bright the pixel underneath already is, never by screen
-  // radius: a radius ramp switched them off inside a disc and carved a dark ring out
-  // of the glow. Near the sun the sky is already at full brightness, so adding rays
-  // there only doubles the glare; the weight falls to almost nothing before the base
-  // saturates, and the bright sky itself carries the glow instead.
-  float skyDamp = smoothstep(0.28, 0.72, luma(base));
-  col += rays * mix(2.6, 0.05, skyDamp) * uGodrays;
+  // Shafts only show where the pixel underneath is dark — canopy, trunk, shaded
+  // ground. A gate that ramps *up* with the base luma does the opposite: its centre
+  // value is the lowest on screen, so the product of gate and falloff peaks on an
+  // annulus and draws a bright circle with a hollow middle.
+  float isSurface = 1.0 - smoothstep(0.22, 0.48, luma(base));
+  col += rays * (isSurface * 2.4 + 0.06) * uGodrays;
 
   col += flare * uFlare;
 
