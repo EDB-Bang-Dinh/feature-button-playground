@@ -210,28 +210,33 @@ struct Hit {
 float sunSoftness() {
   return tan(uSunRadius);
 }
-// Soft shadow marched through the distance field. The field holds the clearance
-// to the nearest solid surface, so a sample that passes a body closely sees it as
-// a wide cone and is shadowed, one that passes far away stays lit; stepping by a
-// fraction of that clearance keeps the march short.
+// Shadow from four exact voxel traversals spread over the sun's angular disc,
+// with the sample pattern rotated per pixel. Nothing reads the interpolated
+// distance field, so a flat surface cannot pick up the blotches that the field's
+// texel-to-texel blending produced; the shape of the shadow is the real voxel
+// silhouette and the penumbra comes from the cone spread.
 float softShadow(vec3 origin, vec3 normal, vec3 dir, float coneAngle, float maxDistance) {
-  vec3 ro = origin + normal * 0.06;
-  float res = 1.0;
-  float t = 0.15;
-  float k = clamp(0.08 / max(coneAngle, 0.005), 10.0, 28.0);
-  for (int i = 0; i < 48; i++) {
-    if (t > maxDistance) break;
-    vec3 p = ro + dir * t;
-    vec3 g = p - uGridOrigin;
-    if (g.x < 0.0 || g.y < 0.0 || g.z < 0.0 || g.x >= float(GRID.x) || g.y >= float(GRID.y) || g.z >= float(GRID.z)) {
-      break;
+  vec3 ro = origin + normal * 0.015 - uGridOrigin;
+  vec3 tAxis, bAxis;
+  orthonormalBasis(dir, tAxis, bAxis);
+
+  float radius = clamp(coneAngle * 0.55, 0.002, 0.035);
+  float rot = hash21(floor(gl_FragCoord.xy)) * 2.0 * PI;
+  float lit = 0.0;
+
+  for (int i = 0; i < 4; i++) {
+    float fi = float(i);
+    float r = sqrt((fi + 0.5) / 4.0) * radius;
+    float theta = fi * 2.39996323 + rot;
+    vec3 sampleDir = normalize(dir + (tAxis * cos(theta) + bAxis * sin(theta)) * r);
+
+    float hitT; ivec3 cell; vec3 hitN; vec3 hitAlb;
+    if (!dda(ro, sampleDir, maxDistance, hitT, cell, hitN, hitAlb)) {
+      lit += 1.0;
     }
-    float dist = texture(uDist, (g + 0.5) / vec3(GRID)).r * 24.0;
-    if (dist < 0.05) return 0.0;
-    res = min(res, k * dist / t);
-    t += clamp(dist * 0.6, 0.15, 1.8);
   }
-  return clamp(res, 0.0, 1.0);
+
+  return lit * 0.25;
 }
 
 Hit intersectScene(vec3 ro, vec3 rd) {
@@ -416,19 +421,13 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo, out float sunVis) {
 vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk);
 
 vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
-  vec3 g = p - uGridOrigin;
-  float ao = 1.0;
-  if (g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0 && g.x <= float(GRID.x) && g.y <= float(GRID.y) && g.z <= float(GRID.z)) {
-    // The field measures the clearance to the nearest solid surface, so zero
-    // means the point sits on a surface. Sampling at the texel centre and
-    // restoring world units makes the ramp read in blocks, not in grid fractions.
-    float d = texture(uDist, clamp((g + 0.5) / vec3(GRID), 0.0, 1.0)).r * 24.0;
-    ao = clamp(d * 0.15 + 0.35, 0.2, 1.0);
-  }
+  // No distance-field ambient occlusion here: on a flat plane the interpolated
+  // clearance reads as scattered spots, and the shadow shape is already carried
+  // by the cone-traced sun visibility below.
   // Sky occlusion: a point the sun cannot reach also sees less of the sky, so
   // the ambient falls off inside a shadow instead of filling it in.
   float skyOcc = mix(0.14, 1.0, sunVis);
-  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.26 * ao * skyOcc;
+  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.26 * skyOcc;
 
   // One indirect bounce per sample: a cosine-ish direction over the hemisphere.
   // The directions are fixed, so neighbouring pixels get the same estimate and
@@ -634,7 +633,7 @@ vec3 acesFilm(vec3 x) {
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-vec3 decodeNormal(vec3 g) { vec2 p = g.xy * 2.0 - 1.0; return dot(p, p) < 1e-6 ? vec3(0.0, 0.0, 1.0) : normalize(vec3(p, 0.0)); }
+vec3 decodeNormal(vec3 g) { vec2 p = g.xy * 2.0 - 1.0; float nz = sqrt(max(0.0, 1.0 - dot(p, p))); return normalize(vec3(p, nz)); }
 
 vec3 resample() {
   vec2 coord = vUv * uAccumSize - 0.5;
@@ -724,7 +723,7 @@ vec3 rayBright(vec2 uv) {
   vec3 c = sampleSource(uv);
   float skyMask = smoothstep(0.45, 0.72, luma(c));
   float distToSun = length(uv - uSunScreen);
-  float sunWeight = exp(-distToSun * 3.6);
+  float sunWeight = exp(-distToSun * 2.4);
   return vec3(1.0, 0.88, 0.65) * skyMask * sunWeight;
 }
 
@@ -784,7 +783,7 @@ void main() {
   // its blue instead of washing to white; the ghosts keep their own weight.
   float sunDist = length((vUv - uSunScreen) * vec2(aspect, 1.0));
   float centerDamp = smoothstep(0.03, 0.22, sunDist);
-  col += rays * mix(0.12, 1.75, centerDamp) * uGodrays;
+  col += rays * mix(0.12, 2.85, centerDamp) * uGodrays;
 
   col += flare * uFlare;
 
