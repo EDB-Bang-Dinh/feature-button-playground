@@ -351,17 +351,16 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
   if (uDayFactor > 0.04) {
     float ang = max(1.0 - sd, 0.0);
-    // The wide term used to carry so much light that the tone curve clipped a huge
-    // disc to white, and the core's colour deficit turned the centre cream. The haze
-    // is now barely there, so the sky keeps its own colour, and the core is tighter
-    // and dimmer, so the clipped area shrinks instead of becoming a blob.
-    float wideScatter = exp(-ang * 18.0) * 0.035;
-    float corona = exp(-ang * 320.0) * 0.35;
-    float sunCore = exp(-ang * 2600.0) * 3.8;
-    c += vec3(1.0, 0.82, 0.55) * wideScatter * sunFactor;
+    // The sky is no longer clamped in the ray pass, so these values reach the tone
+    // curve as real HDR and roll off on their own. Keep the wide haze small, because
+    // a broad term is what turned the whole glow into one white blob.
+    float wideScatter = exp(-ang * 24.0) * 0.04;
+    float corona = exp(-ang * 380.0) * 0.35;
+    float sunCore = exp(-ang * 2800.0) * 4.5;
+    c += vec3(1.0, 0.82, 0.54) * wideScatter * sunFactor;
     c += vec3(1.0, 0.88, 0.68) * corona * sunFactor;
     if (withDisk && uDayFactor > 0.2) {
-      c += vec3(1.0, 0.95, 0.86) * sunCore * sunFactor * (1.0 - cloudMask * 0.35);
+      c += vec3(1.0, 0.96, 0.88) * sunCore * sunFactor * (1.0 - cloudMask * 0.35);
     }
   }
   return c;
@@ -573,7 +572,14 @@ void main() {
   }
 
   float depthCode = primaryT < 1.0e8 ? min(primaryT, DEPTH_RANGE) / DEPTH_RANGE : 1.0;
-  fragColor = vec4(clampRadiance(radiance), depthCode);
+  // The clamp is a firefly guard for surfaces, where an indirect hit on the sun can
+  // throw one pixel far above its neighbours. The sky is not a firefly: clamping it
+  // rescales the whole sun down to the clamp value, which is a flat plateau with a
+  // hard knee where the plateau ends. The ray buffer is float, so an unclamped sky
+  // reaches the display pass as real HDR and the tone curve rolls it off smoothly
+  // instead of drawing a white disc with an outline.
+  vec3 finalRad = hit.kind == 0 ? min(max(radiance, vec3(0.0)), vec3(16.0)) : clampRadiance(radiance);
+  fragColor = vec4(finalRad, depthCode);
 }
 `;
 
@@ -734,7 +740,7 @@ vec3 sampleSource(vec2 uv) {
 
 vec3 brightPass(vec2 uv) {
   vec3 c = sampleSource(uv);
-  float b = smoothstep(0.92, 1.15, luma(c));
+  float b = smoothstep(0.95, 1.15, luma(c));
   return c * b;
 }
 
@@ -762,7 +768,7 @@ void main() {
     for (int i = 0; i < 24; i++) {
       float fi = float(i);
       float ang = fi * 2.39996323;
-      float r = sqrt((fi + 0.5) / 24.0) * 0.03;
+      float r = sqrt((fi + 0.5) / 24.0) * 0.012;
       vec2 uv = vUv + vec2(cos(ang) * r / aspect, sin(ang) * r);
       if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) { bloom += brightPass(uv); bw += 1.0; }
     }
@@ -806,12 +812,11 @@ void main() {
 
   // Shafts weighted by how bright the pixel underneath already is, never by screen
   // radius: a radius ramp switched them off inside a disc and carved a dark ring out
-  // of the glow. The luma band is deliberately wide, because a narrow window puts the
-  // same ring on the edge of the sun's glow — that is where the base crosses the ramp.
-  // Spread over the whole glow the shafts dissolve into the orange sunset instead of
-  // stopping on a line, and the sky outside still gets the low weight that keeps it blue.
-  float skyDamp = smoothstep(0.35, 0.92, luma(base));
-  col += rays * mix(2.6, 0.35, skyDamp) * uGodrays;
+  // of the glow. Near the sun the sky is already at full brightness, so adding rays
+  // there only doubles the glare; the weight falls to almost nothing before the base
+  // saturates, and the bright sky itself carries the glow instead.
+  float skyDamp = smoothstep(0.28, 0.72, luma(base));
+  col += rays * mix(2.6, 0.05, skyDamp) * uGodrays;
 
   col += flare * uFlare;
 
