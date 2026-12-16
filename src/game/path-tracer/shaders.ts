@@ -741,7 +741,10 @@ vec3 rayBright(vec2 uv) {
   vec3 c = sampleSource(uv);
   float skyMask = smoothstep(0.45, 0.72, luma(c));
   float distToSun = length(uv - uSunScreen);
-  float sunWeight = exp(-distToSun * 2.4);
+  // Gaussian in the squared screen distance rather than exponential in the distance:
+  // the falloff is what sets how far the shafts reach, and a squared curve keeps
+  // dropping smoothly instead of leaving a tail that stops on a visible edge.
+  float sunWeight = exp(-distToSun * distToSun * 14.0);
   return vec3(1.0, 0.88, 0.65) * skyMask * sunWeight;
 }
 
@@ -797,11 +800,13 @@ void main() {
   vec3 col = base;
   col += bloom * uBloomIntensity * uBloom;
 
-  // Long gold/white shafts, weighted by how bright the underlying pixel already
-  // is rather than by its distance from the sun: damping on screen radius carved a
-  // dark ring around the disc, while gating on luma only holds the shafts back where
-  // the sky is already blown out. The ghosts keep their own weight.
-  float skyDamp = smoothstep(0.45, 0.85, luma(base));
+  // Shafts weighted by how bright the pixel underneath already is, never by screen
+  // radius: a radius ramp switched them off inside a disc and carved a dark ring out
+  // of the glow. The luma band is deliberately wide, because a narrow window puts the
+  // same ring on the edge of the sun's glow — that is where the base crosses the ramp.
+  // Spread over the whole glow the shafts dissolve into the orange sunset instead of
+  // stopping on a line, and the sky outside still gets the low weight that keeps it blue.
+  float skyDamp = smoothstep(0.35, 0.92, luma(base));
   col += rays * mix(2.6, 0.35, skyDamp) * uGodrays;
 
   col += flare * uFlare;
