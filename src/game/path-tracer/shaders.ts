@@ -213,10 +213,27 @@ float sunSoftness() {
 // Distance to the first solid voxel along a straight line, or -1.0 when nothing
 // blocks the path. The offsets are in world space and the traversal works in grid
 // space, so the origin is shifted here once for every caller.
+// The start point has to clear the surface's own voxel: dda tests the cell it enters,
+// so a ray that begins inside that voxel reports a hit at t = 0 and the point shades
+// as fully blocked. The bias along the light direction stays small, because every unit
+// of it lifts the whole shadow off the surface it belongs to and opens a bright seam
+// where a wall meets the ground.
 float traceVoxelShadowRay(vec3 worldOrigin, vec3 worldNormal, vec3 rayDir, float maxDistance) {
-  vec3 ro = worldOrigin + worldNormal * 0.015 - uGridOrigin;
-  float hitT; ivec3 cell; vec3 hitN; vec3 hitAlb;
-  if (dda(ro, rayDir, maxDistance, hitT, cell, hitN, hitAlb)) return hitT;
+  vec3 gridOrigin = worldOrigin - uGridOrigin;
+  ivec3 selfCell = ivec3(floor(worldOrigin - worldNormal * 0.05 - uGridOrigin));
+  vec3 ro = gridOrigin + worldNormal * 0.045 + rayDir * 0.004;
+  float maxT = maxDistance;
+  float traveled = 0.0;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    float hitT; ivec3 cell; vec3 hitN; vec3 hitAlb;
+    if (!dda(ro, rayDir, maxT, hitT, cell, hitN, hitAlb)) return -1.0;
+    if (cell != selfCell) return hitT + traveled;
+    float advance = hitT + 1.05;
+    ro += rayDir * advance;
+    traveled += advance;
+    maxT -= advance;
+    if (maxT <= 0.0) return -1.0;
+  }
   return -1.0;
 }
 
@@ -448,7 +465,7 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
   // Sky occlusion: a point the sun cannot reach also sees less of the sky, so
   // the ambient falls off inside a shadow instead of filling it in.
   float skyOcc = mix(0.16, 1.0, sunVis);
-  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.24 * skyOcc;
+  vec3 bounce = (uSkyHorizon + uSkyZenith) * 0.28 * skyOcc;
 
   // One indirect bounce per sample: a cosine-ish direction over the hemisphere.
   // The directions are fixed, so neighbouring pixels get the same estimate and
@@ -462,7 +479,7 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
     indirect += rad * albedo * 0.5;
   }
   if (count > 0) indirect /= float(count);
-  indirect *= mix(0.25, 1.15, sunVis);
+  indirect *= mix(0.22, 0.45, sunVis);
   return albedo * bounce + indirect;
 }
 
@@ -691,7 +708,7 @@ vec3 denoisePass(ivec2 p) {
       vec3 g = gbuf(q);
       float wn = pow(max(dot(decodeNormal(g), n0), 0.0), 24.0);
       float wd = exp(-abs(g.z - d0) * 120.0);
-      float wc = exp(-abs(luma(fetchAccum(q)) - l0) * 6.0);
+      float wc = exp(-abs(luma(fetchAccum(q)) - l0) * 18.0);
       float w = wn * wd * wc;
       if (x == 0 && y == 0) w = max(w, 1e-3);
       sum += fetchAccum(q) * w;
