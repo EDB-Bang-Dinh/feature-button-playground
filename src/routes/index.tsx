@@ -1,7 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Canvas, useThree } from "@react-three/fiber";
-import { Suspense, useEffect, useRef } from "react";
+import { Canvas } from "@react-three/fiber";
+import { Suspense, useRef } from "react";
 import { FpsCounter } from "@/game/FpsCounter";
+import { FpsLock } from "@/game/FpsLock";
+import { ClockWidget, WeatherWidget } from "@/game/Hud";
 import { World } from "@/game/World";
 import { useGame } from "@/game/settings";
 
@@ -11,27 +13,6 @@ const PT_STATUS: Record<string, string> = {
   error: "lỗi",
   disabled: "tắt",
 };
-
-function FpsLock() {
-  const { invalidate } = useThree();
-  useEffect(() => {
-    let handle: number;
-    let lastTime = performance.now();
-    const interval = 1000 / 60;
-
-    const loop = (now: number) => {
-      handle = requestAnimationFrame(loop);
-      const delta = now - lastTime;
-      if (delta >= interval) {
-        lastTime = now - (delta % interval);
-        invalidate();
-      }
-    };
-    handle = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(handle);
-  }, [invalidate]);
-  return null;
-}
 
 function PtSamplesBadge() {
   const pathTracing = useGame((s) => s.pathTracing);
@@ -109,6 +90,10 @@ function Game() {
           <span ref={fpsDisplayRef}>--</span>
         </div>
         <PtSamplesBadge />
+      </div>
+      <div className="pointer-events-none absolute right-4 top-4 z-10 flex flex-col items-end gap-2">
+        <WeatherWidget />
+        <ClockWidget />
       </div>
       <div
         aria-hidden="true"

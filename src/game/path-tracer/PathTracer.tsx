@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
-import { useGame, type Settings } from "../settings";
+import { useGame, WEATHER_MODES, type Settings } from "../settings";
 import {
   TORCH_COUNT,
   WATER,
@@ -116,6 +116,13 @@ class VoxelRayTracer {
   private requestSeq = 0;
   private pendingId = 0;
 
+  // Weather is eased on the frame clock instead of being read straight from the store:
+  // a mode switch then fades over about a second and a half, and the shader never sees
+  // a discontinuity that the denoiser would have to smear.
+  private rainNow = 0;
+  private windNow = 0;
+  private lastUniformTime = 0;
+
   private readonly traceUniforms = {
     uVolume: { value: this.volume },
     uDist: { value: this.distField },
@@ -143,6 +150,8 @@ class VoxelRayTracer {
     uWaterAmbient: { value: new THREE.Vector3() },
     uTime: { value: 0 },
     uWaveAmp: { value: 0.05 },
+    uRainFactor: { value: 0 },
+    uWindFactor: { value: 0 },
     uTorchPos: {
       value: Array.from({ length: TORCH_COUNT }, () => new THREE.Vector3(0, TORCH_OFF, 0)),
     },
@@ -200,6 +209,8 @@ class VoxelRayTracer {
     uBloomIntensity: { value: 0.4 },
     uGodrays: { value: 1 },
     uFlare: { value: 1 },
+    uRainFactor: { value: 0 },
+    uWindFactor: { value: 0 },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -408,8 +419,18 @@ class VoxelRayTracer {
     );
     setVec3(u.uWaterAmbient.value, waterColor, 0.6 * brightness);
 
-    u.uTime.value = performance.now() * 0.001;
+    const now = performance.now();
+    const elapsed = this.lastUniformTime ? Math.min((now - this.lastUniformTime) / 1000, 0.25) : 0;
+    this.lastUniformTime = now;
+    const mode = WEATHER_MODES[s.weatherMode];
+    const ease = 1 - Math.exp(-elapsed * 2.2);
+    this.rainNow += (mode.rain - this.rainNow) * ease;
+    this.windNow += (mode.wind - this.windNow) * ease;
+
+    u.uTime.value = now * 0.001;
     u.uWaveAmp.value = s.water ? THREE.MathUtils.clamp(0.03 + s.waveIntensity * 0.1, 0, 0.26) : 0;
+    u.uRainFactor.value = this.rainNow;
+    u.uWindFactor.value = this.windNow;
 
     const nightFactor = 1 - THREE.MathUtils.smoothstep(sunDir.y, -0.1, 0.15);
     const torchOn = s.torches ? 1 : 0;
@@ -495,12 +516,18 @@ class VoxelRayTracer {
     pu.uGBuffer.value = this.gbuffer?.texture ?? null;
     pu.uResolution.value.set(cssWidth, cssHeight);
     pu.uSunScreen.value.set(this.sunWorld.x * 0.5 + 0.5, this.sunWorld.y * 0.5 + 0.5);
-    pu.uSunVisible.value = inFront && sunDir.y > -0.05 ? 1 : 0;
+    // Under rain the sun is behind a sheet, so the shafts and the lens ghosts have
+    // nothing to come through. The screen-space sun position stays live because the
+    // weather state itself is what the post pass needs to slant the streaks.
+    const overcast = this.rainNow > 0.5;
+    pu.uSunVisible.value = inFront && sunDir.y > -0.05 && !overcast ? 1 : 0;
     pu.uTime.value = performance.now() * 0.001;
     pu.uBloom.value = s.bloom ? 1 : 0;
     pu.uBloomIntensity.value = s.bloomIntensity;
-    pu.uGodrays.value = s.godrays ? 1 : 0;
-    pu.uFlare.value = s.godrays ? 1 : 0;
+    pu.uGodrays.value = s.godrays && !overcast ? 1 : 0;
+    pu.uFlare.value = s.godrays && !overcast ? 1 : 0;
+    pu.uRainFactor.value = this.rainNow;
+    pu.uWindFactor.value = this.windNow;
   }
 }
 

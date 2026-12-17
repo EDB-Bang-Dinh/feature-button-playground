@@ -569,7 +569,12 @@ export function World() {
     [waterMaps],
   );
 
-  const partCount = s.weather === "clear" ? 0 : Math.floor(2500 * s.particleDensity);
+  // Rain gets a denser column than snow or a storm's drizzle: the drop streaks need
+  // overlap before the fall reads as weather instead of as scattered dots.
+  const partCount =
+    s.weather === "clear"
+      ? 0
+      : Math.floor((s.weather === "rain" ? 4200 : 2500) * s.particleDensity);
   const homeX = home.cx * CHUNK + CHUNK / 2;
   const homeZ = home.cz * CHUNK + CHUNK / 2;
   const partGeo = useMemo(() => {

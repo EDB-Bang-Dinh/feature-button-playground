@@ -1,9 +1,26 @@
 import { create } from "zustand";
 
 export type Weather = "clear" | "rain" | "storm" | "snow";
+
+// The three modes the on-screen selector offers. `weather`/`windStrength` are what
+// the rasterised scene already reads (particles, water churn, grass and leaf sway);
+// rain/wind are the raw factors the ray tracer blends every weather effect with, so
+// a mode switch fades instead of snapping.
+export type WeatherMode = "sunny" | "windy" | "rainy";
+
+export const WEATHER_MODES: Record<
+  WeatherMode,
+  { label: string; rain: number; wind: number; weather: Weather; windStrength: number }
+> = {
+  sunny: { label: "Nắng", rain: 0, wind: 0, weather: "clear", windStrength: 0.6 },
+  windy: { label: "Gió", rain: 0, wind: 1, weather: "clear", windStrength: 1.6 },
+  rainy: { label: "Mưa", rain: 1, wind: 0.7, weather: "rain", windStrength: 1.2 },
+};
+
 export type Settings = {
   time: number;
   daySpeed: number;
+  weatherMode: WeatherMode;
   sunIntensity: number;
   moonIntensity: number;
   ambient: number;
@@ -66,6 +83,7 @@ export type Settings = {
 export const DEFAULTS: Settings = {
   time: 17,
   daySpeed: 0.1,
+  weatherMode: "sunny",
   sunIntensity: 0.85,
   moonIntensity: 0.35,
   ambient: 0.35,
@@ -318,8 +336,9 @@ export const PRESETS: Record<string, Partial<Settings>> = {
 
 export type PathTracingStatus = "disabled" | "building" | "active" | "error";
 
-// ?preset=Performance | ?pt=0 | ?dpr=1 | ?time=12 | ?speed=0 — mở bản nhẹ hoặc ghim
-// khung giờ mà không cần chỉnh tay (`?speed=0` dừng vòng ngày/đêm).
+// ?preset=Performance | ?pt=0 | ?dpr=1 | ?time=12 | ?speed=0 | ?weather=rainy — mở bản
+// nhẹ, ghim khung giờ mà không cần chỉnh tay (`?speed=0` dừng vòng ngày/đêm), hoặc
+// chọn sẵn chế độ thời tiết (`sunny` / `windy` / `rainy`).
 function querySettings(): Partial<Settings> {
   if (typeof window === "undefined") return {};
   const params = new URLSearchParams(window.location.search);
@@ -337,6 +356,12 @@ function querySettings(): Partial<Settings> {
   if (params.has("speed") && Number.isFinite(speed) && speed >= 0 && speed <= 2) {
     out.daySpeed = speed;
   }
+  const weather = params.get("weather") as WeatherMode | null;
+  if (weather && weather in WEATHER_MODES) {
+    out.weatherMode = weather;
+    out.weather = WEATHER_MODES[weather].weather;
+    out.windStrength = WEATHER_MODES[weather].windStrength;
+  }
   return out;
 }
 
@@ -346,6 +371,7 @@ type Store = Settings & {
   pathTracingStatus: PathTracingStatus;
   setPathTracingStatus: (status: PathTracingStatus) => void;
   set: (p: Partial<Settings>) => void;
+  setWeatherMode: (mode: WeatherMode) => void;
   preset: (n: string) => void;
 };
 
@@ -355,6 +381,10 @@ export const useGame = create<Store>((set) => ({
   pathTracingStatus: (INITIAL.pathTracing ?? DEFAULTS.pathTracing) ? "building" : "disabled",
   setPathTracingStatus: (pathTracingStatus) => set({ pathTracingStatus }),
   set: (p) => set(p),
+  setWeatherMode: (weatherMode) => {
+    const mode = WEATHER_MODES[weatherMode];
+    set({ weatherMode, weather: mode.weather, windStrength: mode.windStrength });
+  },
   preset: (n) => {
     const next = { ...DEFAULTS, ...PRESETS[n] };
     set({ ...next, pathTracingStatus: next.pathTracing ? "building" : "disabled" });

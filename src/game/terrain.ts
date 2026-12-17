@@ -33,7 +33,9 @@ const GRASS = 0x5fa83b;
 const DIRT = 0x7a5534;
 const STONE = 0x7c7c7c;
 const TRUNK = 0x5b3d22;
-const LEAF = 0x3f8a2c;
+// Exported because the voxel window marks this colour's cells with a spare alpha so
+// the ray tracer can tell a swaying canopy from static ground.
+export const LEAF = 0x3f8a2c;
 
 const columnLow = (x: number, z: number) =>
   Math.min(height(x, z), height(x + 1, z), height(x - 1, z), height(x, z + 1), height(x, z - 1)) -

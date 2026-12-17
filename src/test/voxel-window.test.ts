@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CHUNK, WINDOW, WINDOW_Y_BELOW, columnVoxels, windowOrigin } from "../game/terrain";
+import { CHUNK, LEAF, WINDOW, WINDOW_Y_BELOW, columnVoxels, windowOrigin } from "../game/terrain";
 import { VOXEL_GRID, buildVoxelWindow, gridOrigin } from "../game/path-tracer/voxel-volume";
 
 const { x: GX, y: GY, z: GZ } = VOXEL_GRID;
@@ -16,6 +16,7 @@ describe("buildVoxelWindow", () => {
 
   it("stores every voxel in the cell the shader will read it from", () => {
     let filled = 0;
+    let canopies = 0;
     for (let gz = 0; gz < GZ; gz++)
       for (let gx = 0; gx < GX; gx++)
         for (const [wy, packed] of columnVoxels(originX + gx, originZ + gz)) {
@@ -28,12 +29,18 @@ describe("buildVoxelWindow", () => {
           const fz = Math.floor(originZ + gz - o.z);
           expect([fx, fy, fz]).toEqual([gx, gy, gz]);
           const i = cell(gx, gy, gz) * 4;
-          expect(built.volume[i + 3]).toBe(255);
+          const alpha = built.volume[i + 3]!;
+          // Alpha is the traversal's solidity test. A canopy cell is marked with the
+          // one spare step below opaque so the wind can move leaves and nothing else.
+          expect(alpha).toBe(packed === LEAF ? 254 : 255);
+          expect(alpha / 255).toBeGreaterThan(0.5);
+          if (packed === LEAF) canopies++;
           expect(built.solid[cell(gx, gy, gz)]).toBe(1);
           filled++;
           expect(packed).toBeGreaterThan(0);
         }
     expect(filled).toBeGreaterThan(1000);
+    expect(canopies).toBeGreaterThan(0);
   });
 
   it("leaves the cell above the ground empty", () => {

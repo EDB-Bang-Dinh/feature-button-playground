@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { WINDOW, WINDOW_Y, WINDOW_Y_BELOW, columnVoxels } from "../terrain";
+import { LEAF, WINDOW, WINDOW_Y, WINDOW_Y_BELOW, columnVoxels } from "../terrain";
 
 // The tracer marches a fixed-size box of voxels that follows the player, so the
 // world can be generated forever without growing the texture or the shader
@@ -46,7 +46,10 @@ export function buildVoxelWindow(originX: number, originZ: number): VoxelWindow 
         volume[i * 4] = toByte(colorScratch.r);
         volume[i * 4 + 1] = toByte(colorScratch.g);
         volume[i * 4 + 2] = toByte(colorScratch.b);
-        volume[i * 4 + 3] = 255;
+        // Alpha still means "solid" to the traversal (both values clear the 0.5 test),
+        // but the spare step leaves the shader one way to recognise a canopy cell:
+        // 254 is a leaf, 255 is everything that never moves.
+        volume[i * 4 + 3] = packed === LEAF ? 254 : 255;
         solid[i] = 1;
       }
     }

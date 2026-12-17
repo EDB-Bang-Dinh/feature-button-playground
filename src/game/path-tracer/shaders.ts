@@ -25,14 +25,25 @@ uniform float uTanHalfFov;
 uniform float uAspect;
 uniform float uTime;
 uniform float uWaveAmp;
+// Weather, smoothed on the CPU so a mode switch fades instead of snapping. Both are
+// 0 in the default Nắng mode, and every effect they gate returns its input unchanged
+// at 0, so the sunny picture is the picture this shader produced before they existed.
+uniform float uRainFactor;
+uniform float uWindFactor;
 
 const ivec3 GRID = ivec3(${VOXEL_GRID.x}, ${VOXEL_GRID.y}, ${VOXEL_GRID.z});
 const float PI = 3.14159265358979;
 const float TORCH_FLAME_RADIUS = 0.34;
 const float WATER_HALF_EXTENT = 36.0;
 const float SHADOW_EPSILON = 0.005;
-const float CLOUD_HEIGHT = 90.0;
-const float CLOUD_SCALE = 0.0045;
+// The volumetric cloud layer, in world height. Flat base, billowing ceiling.
+const float CLOUD_BOTTOM = 140.0;
+const float CLOUD_TOP = 210.0;
+// How much a fully dense block of cloud removes from a ray crossing it. Over the
+// 70-block thickness that is an optical depth of ~3.5: opaque head-on, thin enough
+// that a grazing view still shows the layer build up gradually toward the horizon.
+const float CLOUD_EXTINCTION = 0.05;
+const float CLOUD_STEPS = 8.0;
 const float DEPTH_RANGE = 400.0;
 const int TORCH_COUNT = 5;
 
@@ -59,15 +70,40 @@ float noise2(vec2 p) {
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-float fbm2(vec2 p) {
-  float v = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 5; i++) {
-    v += a * noise2(p);
-    p = p * 2.03 + vec2(11.3, 7.7);
-    a *= 0.5;
-  }
-  return v;
+// How far the canopy has slid sideways at this point in the world, in blocks.
+// Zero while the wind factor is off, which is what keeps the traversal below exact
+// in the sunny mode. The phase runs on world position so neighbouring trees move out
+// of step, and on uTime so the motion is a deterministic function of the clock rather
+// than a per-pixel sample: the picture moves without ever gaining grain.
+vec2 getWindSway(vec3 worldPos) {
+  if (uWindFactor <= 0.01) return vec2(0.0);
+  float gust = 0.7 + 0.3 * sin(uTime * 0.23 + worldPos.z * 0.04 + worldPos.x * 0.017);
+  float phase = worldPos.x * 0.55 + worldPos.z * 0.41 + uTime * 1.7;
+  float amp = 0.13 * uWindFactor * gust;
+  return vec2(sin(phase), sin(phase * 0.63 + 2.1)) * amp;
+}
+
+// The voxel window marks a canopy cell with alpha 254 instead of 255 (see
+// buildVoxelWindow), which is the only thing that separates a leaf from a grass block
+// once both are packed into the same green.
+bool isLeafCell(float alpha) {
+  return alpha > 0.9 && alpha < 0.999;
+}
+
+// First-order move of a ray's intersection with a surface that slid by an offset: only
+// the component along the surface normal changes the hit distance, so a block pushed
+// sideways keeps its top face where it was and shifts its four sides -- which is
+// exactly what makes a crown read as moving, because the silhouette and the shadow it
+// casts are both carried by those sides. The vertical bob is what lets the top face
+// breathe as well. Grazing faces are skipped: 1/dot(rd,n) there would throw the
+// surface by whole blocks and tear the canopy apart.
+float leafSlide(vec3 ro, vec3 rd, vec3 n, float t) {
+  float nd = dot(rd, n);
+  if (uWindFactor <= 0.01 || abs(nd) < 0.12) return 0.0;
+  vec3 wp = ro + rd * t + uGridOrigin;
+  vec2 sway = getWindSway(wp);
+  float bob = 0.045 * uWindFactor * sin(wp.x * 0.47 - wp.z * 0.39 + uTime * 2.3);
+  return dot(vec3(sway.x, bob, sway.y), n) / nd;
 }
 
 void orthonormalBasis(vec3 n, out vec3 tangent, out vec3 bitangent) {
@@ -89,14 +125,35 @@ vec3 rayDirection(vec2 jitteredPixel) {
   return normalize(uCamForward + ndc.x * uTanHalfFov * uAspect * uCamRight + ndc.y * uTanHalfFov * uCamUp);
 }
 
+// A drop lands in a hashed cell and punches an expanding ring out of it. Which cell,
+// and when, comes from hashing the grid rather than from a per-frame sample, so the
+// rings stay anchored in the world and a settled frame looks exactly like a moving one.
+vec2 rainRippleSlope(vec2 xz) {
+  vec2 cell = floor(xz * 1.6);
+  vec2 rnd = hash22(cell);
+  float phase = fract(uTime * (0.5 + rnd.x * 0.45) + rnd.y);
+  vec2 centre = (cell + 0.15 + 0.7 * rnd) / 1.6;
+  vec2 d = xz - centre;
+  float r = length(d);
+  if (r < 1e-5) return vec2(0.0);
+  float ring = smoothstep(0.05, 0.0, abs(r - phase * 0.34)) * (1.0 - phase);
+  return (d / r) * ring * 0.85;
+}
+
 vec3 waterNormal(vec2 xz, float signY) {
-  float p1 = dot(xz, vec2(0.55, 0.35)) + uTime * 0.9;
-  float p2 = dot(xz, vec2(-0.32, 0.68)) - uTime * 1.3;
-  float p3 = dot(xz, vec2(1.15, -0.85)) + uTime * 2.1;
-  float p4 = dot(xz, vec2(2.3, 1.7)) + uTime * 3.0;
-  float dhx = (0.33 * cos(p1) - 0.128 * cos(p2) + 0.288 * cos(p3) + 0.276 * cos(p4)) * uWaveAmp;
-  float dhz = (0.21 * cos(p1) + 0.272 * cos(p2) - 0.213 * cos(p3) + 0.204 * cos(p4)) * uWaveAmp;
-  return signY * normalize(vec3(-dhx, 1.0, -dhz));
+  // Wind and rain both roughen the surface: the wave trains run faster and their
+  // slopes grow. With both factors at 0 this is the same four-wave sum it always was.
+  float tScale = 1.0 + 0.4 * uWindFactor;
+  float gain = 1.0 + 0.55 * uWindFactor + 0.45 * uRainFactor;
+  float p1 = dot(xz, vec2(0.55, 0.35)) + uTime * 0.9 * tScale;
+  float p2 = dot(xz, vec2(-0.32, 0.68)) - uTime * 1.3 * tScale;
+  float p3 = dot(xz, vec2(1.15, -0.85)) + uTime * 2.1 * tScale;
+  float p4 = dot(xz, vec2(2.3, 1.7)) + uTime * 3.0 * tScale;
+  float dhx = (0.33 * cos(p1) - 0.128 * cos(p2) + 0.288 * cos(p3) + 0.276 * cos(p4)) * uWaveAmp * gain;
+  float dhz = (0.21 * cos(p1) + 0.272 * cos(p2) - 0.213 * cos(p3) + 0.204 * cos(p4)) * uWaveAmp * gain;
+  vec3 n = vec3(-dhx, 1.0, -dhz);
+  if (uRainFactor > 0.01) n += vec3(rainRippleSlope(xz) * uRainFactor, 0.0);
+  return signY * normalize(n);
 }
 
 // Two crossing wave trains focus the light into the net of bright lines that
@@ -141,6 +198,7 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
     vec4 first = texelFetch(uVolume, cell, 0);
     if (first.a > 0.5) {
       hitT = tEnter;
+      if (isLeafCell(first.a)) hitT = max(hitT + leafSlide(origin, rd, hitNormal, tEnter), 0.0);
       hitCell = cell;
       hitAlbedo = first.rgb;
       return true;
@@ -170,6 +228,7 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
     if (v.a > 0.5) {
       hitCell = cell;
       hitAlbedo = v.rgb;
+      if (isLeafCell(v.a)) hitT = max(hitT + leafSlide(origin, rd, hitNormal, hitT), 0.0);
       return true;
     }
   }
@@ -299,6 +358,87 @@ Hit intersectScene(vec3 ro, vec3 rd) {
   return hit;
 }
 
+// Density of the volumetric cloud layer at a world point. The bottom is cut flat and
+// the ceiling billows, because the two are shaped differently: the floor term switches
+// the cloud on over the lowest fifth of the layer, the top term fades it out again at a height
+// that follows the same noise that made the blob, so a dense column towers and a thin
+// one stays low. Rain lowers the coverage threshold instead of raising it, which is
+// what turns scattered cumulus into a sheet.
+float cloudDensityAt(vec3 p) {
+  float h = (p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM);
+  if (h < 0.0 || h > 1.0) return 0.0;
+  float drift = uTime * (0.006 + 0.016 * uWindFactor);
+  vec2 uv = p.xz * 0.0075 + vec2(drift, drift * 0.42);
+  float shape = noise2(uv) * 0.62 + noise2(uv * 2.6 + vec2(4.7, 1.3)) * 0.38;
+  float coverage = mix(0.5, 0.14, uRainFactor);
+  float body = smoothstep(coverage, coverage + 0.26, shape);
+  float floorCut = smoothstep(0.0, 0.2, h);
+  float topCut = 1.0 - smoothstep(0.4 + 0.4 * shape, 1.0, h);
+  return body * floorCut * topCut;
+}
+
+// Eight steps through the layer, front to back, with one shadow sample up the light
+// direction per step. That second sample is what gives a blob its volume: the far side
+// of a bump receives less light than the near side, so the crown reads as round rather
+// than as a painted disc. Beer-Powder stands in for multiple scattering -- a thin
+// slab scatters more light than plain Beer absorption predicts, and the powder term is
+// larger the shallower the optical depth is, which is exactly the soft, glowing rim a
+// cloud has and a solid ball does not.
+vec3 marchClouds(vec3 d, out float cloudMask) {
+  cloudMask = 0.0;
+  if (d.y <= 0.02) return vec3(0.0);
+  vec3 sunDir = normalize(uLightDir);
+  float tEnter = max((CLOUD_BOTTOM - uCamPos.y) / d.y, 0.0);
+  // A horizon ray would otherwise march kilometres of layer; it is saturated long
+  // before that, and the loop breaks out on transmittance anyway.
+  float tExit = min((CLOUD_TOP - uCamPos.y) / d.y, tEnter + 1400.0);
+  float stepLen = (tExit - tEnter) / CLOUD_STEPS;
+  float forward = pow(max(dot(d, sunDir), 0.0), 6.0);
+  // Cream in full day, gold and rose while the sun is low, blue-grey under rain.
+  vec3 dayCol = mix(vec3(0.62, 0.66, 0.78), vec3(1.15, 1.12, 1.05), uDayFactor);
+  vec3 lowCol = vec3(1.3, 0.72, 0.48);
+  vec3 tint = mix(lowCol, dayCol, smoothstep(0.0, 0.5, uDayFactor));
+  tint = mix(tint, vec3(0.3, 0.35, 0.44), uRainFactor);
+
+  vec3 scatter = vec3(0.0);
+  float transmittance = 1.0;
+  for (int i = 0; i < 8; i++) {
+    vec3 p = uCamPos + d * (tEnter + stepLen * (float(i) + 0.5));
+    float dens = cloudDensityAt(p);
+    if (dens <= 0.002) continue;
+    float ahead = cloudDensityAt(p + sunDir * stepLen * 2.5);
+    float lit = mix(0.3, 1.0, 1.0 - clamp(ahead * 1.8, 0.0, 1.0));
+    float od = dens * CLOUD_EXTINCTION * stepLen;
+    float powder = mix(1.0, 1.75, exp(-od * 2.0));
+    scatter += transmittance * tint * lit * powder * (1.0 + 0.8 * forward) * od;
+    transmittance *= exp(-od);
+    if (transmittance < 0.02) {
+      transmittance = 0.0;
+      break;
+    }
+  }
+  float horizonFade = smoothstep(0.02, 0.12, d.y);
+  cloudMask = (1.0 - transmittance) * horizonFade;
+  return scatter * horizonFade;
+}
+
+// Distance haze, applied to every surface the primary ray hit. The first clear span is
+// left untouched: the ground under the player keeps the exact shading it had before fog
+// existed, and only the far field washes toward the sky, which is where the horizon
+// needs the depth. Rain both thickens the haze and takes the warmth out of it.
+vec3 applyAtmosphericFog(vec3 color, float dist, vec3 viewDir) {
+  float span = max(dist - 24.0, 0.0);
+  if (span <= 0.0) return color;
+  float density = mix(0.01, 0.028, uRainFactor);
+  float f = clamp(1.0 - exp(-density * span), 0.0, 1.0);
+  vec3 base = mix(uSkyHorizon, uSkyZenith, 0.28);
+  float toSun = max(dot(viewDir, normalize(uLightDir)), 0.0);
+  vec3 warm = vec3(1.0, 0.55, 0.3) * toSun * 0.3 * uDayFactor;
+  vec3 haze = base + warm;
+  haze = mix(haze, vec3(0.3, 0.35, 0.42) * (0.25 + 0.75 * uDayFactor), uRainFactor);
+  return mix(color, haze, f);
+}
+
 vec3 skyRadiance(vec3 d, bool withDisk) {
   if (d.y < 0.0) return uGroundColor;
   float up = clamp(d.y, 0.0, 1.0);
@@ -316,23 +456,8 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   }
   // Clouds first, so the disc can be drawn over them and stay readable.
   float cloudMask = 0.0;
-  if (d.y > 0.02) {
-    float t = (CLOUD_HEIGHT - uCamPos.y) / d.y;
-    vec2 baseUv =
-      (uCamPos.xz + d.xz * t) * (CLOUD_SCALE * 1.4) + vec2(uTime * 0.012, uTime * 0.005);
-    float n1 = fbm2(baseUv);
-    float n2 = fbm2(baseUv + sunAz.xz * 0.05 + vec2(0.025));
-    float density = smoothstep(0.46, 0.74, n1);
-    if (density > 0.001) {
-      float thickness = clamp((n1 - n2) * 6.5 + 0.35, 0.0, 1.0);
-      vec3 cloudDark = mix(vec3(0.2, 0.24, 0.35), vec3(0.38, 0.45, 0.6), uDayFactor);
-      vec3 cloudBright = mix(vec3(0.55, 0.45, 0.55), vec3(1.05, 1.02, 0.96), uDayFactor);
-      vec3 cloudCol = mix(cloudDark, cloudBright, thickness);
-      float horizonFade = smoothstep(0.02, 0.15, d.y);
-      cloudMask = density * horizonFade * 0.88;
-      c = mix(c, cloudCol, cloudMask);
-    }
-  }
+  vec3 cloudCol = marchClouds(d, cloudMask);
+  c = c * (1.0 - cloudMask) + cloudCol;
   // The disc is drawn after the cloud layer and only partly dimmed by it, so a
   // band passing in front softens the sun instead of erasing it.
   // uDayFactor is the true sun elevation (clamp(sunDir.y * 2 + 0.2, 0, 1)) while
@@ -344,6 +469,9 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   // the moon is.
   float sd = max(dot(d, uLightDir), 0.0);
   float sunFactor = clamp(uDayFactor * 2.5, 0.0, 1.0);
+  // Rain hides the sun behind the sheet it just drew: the glow is cut down to the
+  // diffuse level rather than removed, so the sky still knows where the light is.
+  float haze = mix(1.0, 0.28, uRainFactor);
   if (uDayFactor > 0.04) {
     float ang = max(1.0 - sd, 0.0);
     // The sky is no longer clamped in the ray pass, so these values reach the tone
@@ -352,10 +480,11 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
     float wideScatter = exp(-ang * 24.0) * 0.04;
     float corona = exp(-ang * 380.0) * 0.35;
     float sunCore = exp(-ang * 2800.0) * 4.5;
-    c += vec3(1.0, 0.82, 0.54) * wideScatter * sunFactor;
-    c += vec3(1.0, 0.88, 0.68) * corona * sunFactor;
+    c += vec3(1.0, 0.82, 0.54) * wideScatter * sunFactor * haze;
+    c += vec3(1.0, 0.88, 0.68) * corona * sunFactor * haze;
     if (withDisk && uDayFactor > 0.2) {
-      c += vec3(1.0, 0.96, 0.88) * sunCore * sunFactor * (1.0 - cloudMask * 0.35);
+      float occlude = 1.0 - cloudMask * mix(0.35, 0.95, uRainFactor);
+      c += vec3(1.0, 0.96, 0.88) * sunCore * sunFactor * occlude * haze;
     }
   }
   return c;
@@ -557,13 +686,31 @@ void main() {
   } else {
     vec3 p = uCamPos + dir * primaryT;
     float sunVis = 1.0;
-    radiance = rayDirect(p, hit.normal, hit.albedo, sunVis) + rayIndirect(p, hit.normal, hit.albedo, sunVis);
+    // Rain darkens every material and lays a thin film of water on the faces that look
+    // up at the sky, which is what makes wet grass, stone and wood read as wet instead
+    // of merely dim: the film mirrors the sky with a dielectric Fresnel curve, so it
+    // only appears where the view grazes the surface.
+    vec3 albedo = hit.albedo * mix(1.0, 0.68, uRainFactor);
+    radiance = rayDirect(p, hit.normal, albedo, sunVis) + rayIndirect(p, hit.normal, albedo, sunVis);
+    if (uRainFactor > 0.01 && hit.normal.y > 0.5) {
+      vec3 reflDir = reflect(dir, hit.normal);
+      float cosI = max(reflDir.y, 1e-4);
+      float wet = clamp(fresnelDielectric(cosI, 1.33) * uRainFactor * 1.6, 0.0, 0.55);
+      radiance = mix(radiance, skyRadiance(reflDir, false), wet);
+    }
   }
 
   if (submerged) {
     float dist = min(primaryT, 16.0);
     vec3 att = exp(-uWaterAbsorb * dist);
     radiance = radiance * att + uWaterAmbient * (1.0 - att) * 0.5;
+  }
+
+  // Haze goes on every surface the primary ray found -- terrain and the lake alike --
+  // but not while the camera is under water, where the absorption above already is the
+  // haze. The sky keeps its own distance term inside skyRadiance.
+  if (hit.kind != 0 && !submerged) {
+    radiance = applyAtmosphericFog(radiance, min(primaryT, DEPTH_RANGE), dir);
   }
 
   float depthCode = primaryT < 1.0e8 ? min(primaryT, DEPTH_RANGE) / DEPTH_RANGE : 1.0;
@@ -724,10 +871,18 @@ uniform float uBloomIntensity;
 uniform float uGodrays;
 uniform float uFlare;
 uniform float uRayLod;
+uniform float uRainFactor;
+uniform float uWindFactor;
 in vec2 vUv;
 out vec4 fragColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+float postHash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
 
 vec3 sampleSource(vec2 uv) {
   return texture(uPT, uv).rgb;
@@ -813,6 +968,39 @@ void main() {
   col += rays * (isSurface * 2.4 + 0.06) * uGodrays;
 
   col += flare * uFlare;
+
+  // Two layers of slanted streaks: the near one is long, bright and fast, the far one
+  // short, faint and slow, which is what gives falling water depth instead of a texture
+  // sliding over the image. The work is done in a sheared coordinate, so the streaks are
+  // straight lines tilted by the wind and they scroll along their own length. They are
+  // also cut back where the frame behind them is dark, so rain keeps to the sky and the
+  // lit ground rather than smearing a veil over shadow.
+  if (uRainFactor > 0.01) {
+    vec2 res = max(uResolution, vec2(1.0));
+    vec2 p = vUv * res;
+    float slant = 0.06 + 0.24 * uWindFactor;
+    vec3 rain = vec3(0.0);
+    for (int i = 0; i < 2; i++) {
+      float fi = float(i);
+      vec2 spacing = mix(vec2(52.0, 190.0), vec2(30.0, 105.0), fi);
+      float speed = mix(2.6, 1.35, fi);
+      vec2 q = vec2(p.x - slant * p.y, p.y + uTime * speed * 60.0);
+      float colId = floor(q.x / spacing.x);
+      float rowId = floor(q.y / spacing.y);
+      float jitter = postHash(vec2(colId, fi * 7.0));
+      float present = step(0.42, postHash(vec2(colId, rowId + fi * 13.0)));
+      float xLine = (colId + 0.28 + 0.44 * jitter) * spacing.x;
+      float width = mix(1.7, 1.05, fi);
+      float streak = 1.0 - smoothstep(0.0, width, abs(p.x - xLine));
+      float phase = fract(q.y / spacing.y);
+      float len = mix(0.42, 0.26, fi);
+      float head = smoothstep(0.0, 0.07, phase);
+      float tail = smoothstep(len, len - 0.07, phase);
+      rain += vec3(0.72, 0.8, 0.92) * streak * head * tail * present * mix(0.5, 0.26, fi);
+    }
+    float behind = smoothstep(0.05, 0.32, luma(base));
+    col += rain * uRainFactor * (0.32 + 0.68 * behind);
+  }
 
   col = col / (1.0 + max(vec3(0.0), col - 0.95) * 0.5);
   col = clamp(col, vec3(0.0), vec3(1.0));
