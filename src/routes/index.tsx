@@ -3,7 +3,6 @@ import { Canvas, useThree } from "@react-three/fiber";
 import { Suspense, useEffect, useRef } from "react";
 import { FpsCounter } from "@/game/FpsCounter";
 import { World } from "@/game/World";
-import { Panel } from "@/game/Panel";
 import { useGame } from "@/game/settings";
 
 const PT_STATUS: Record<string, string> = {
@@ -54,13 +53,13 @@ export const Route = createFileRoute("/")({
   ssr: false,
   head: () => ({
     meta: [
-      { title: "Voxel Shader — Ray Tracing thời gian thực" },
+      { title: "MineRay Tracing — Ray tracing thời gian thực" },
       {
         name: "description",
         content:
-          "Thế giới voxel với phản chiếu ray tracing đa lần nảy, ánh sáng môi trường và bảng điều khiển shader.",
+          "Thế giới voxel với phản chiếu ray tracing đa lần nảy, ánh sáng môi trường và chu kỳ ngày đêm tự động.",
       },
-      { property: "og:title", content: "Voxel Shader — Ray Tracing thời gian thực" },
+      { property: "og:title", content: "MineRay Tracing — Ray tracing thời gian thực" },
       {
         property: "og:description",
         content:
@@ -94,6 +93,17 @@ function Game() {
         </Suspense>
       </Canvas>
       <div className="pointer-events-none absolute left-4 top-4 z-10 flex flex-col items-start gap-2">
+        <div className="rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 shadow-lg backdrop-blur-md">
+          <h1 className="font-display text-xl leading-none text-primary">MineRay</h1>
+          <p className="mt-1.5 font-display text-[10px] leading-none tracking-[0.42em] text-white/55">
+            Tracing
+          </p>
+          <p className="mt-2 font-mono text-[10px] leading-relaxed text-white/50">
+            Version 1: Graphic
+            <br />
+            Version 2: Chunk and Environment
+          </p>
+        </div>
         <div className="flex items-center gap-2 rounded-md border border-white/15 bg-slate-950/60 px-3 py-2 font-mono text-xs text-white shadow-lg backdrop-blur-md">
           <span className="text-emerald-300">FPS</span>
           <span ref={fpsDisplayRef}>--</span>
@@ -111,7 +121,6 @@ function Game() {
         Nhấp vào cảnh để bắt đầu · WASD di chuyển · Shift chạy · ←→ xoay · Space nhảy · chuột xoay
         góc nhìn (kéo chuột nếu trình duyệt chặn pointer lock)
       </div>
-      <Panel />
     </div>
   );
 }

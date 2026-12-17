@@ -635,7 +635,11 @@ export function World() {
         updateWaterMaps(waterMaps, t, g.windStrength);
       }
     }
-    if (!g.pathTracing && g.daySpeed > 0) {
+    // The day clock runs in every mode: the ray tracer reads `sunDirection(s.time)`
+    // from the store on each frame, so the sun rises and sets while it owns the
+    // frame. Throttled to 20 Hz because `time` lives in the store and every write
+    // re-renders the scene graph.
+    if (g.daySpeed > 0) {
       timeUpdate.current += dt;
       if (timeUpdate.current >= 1 / 20) {
         g.set({ time: (g.time + timeUpdate.current * g.daySpeed) % 24 });

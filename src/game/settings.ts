@@ -65,7 +65,7 @@ export type Settings = {
 
 export const DEFAULTS: Settings = {
   time: 17,
-  daySpeed: 0,
+  daySpeed: 0.1,
   sunIntensity: 0.85,
   moonIntensity: 0.35,
   ambient: 0.35,
@@ -318,8 +318,8 @@ export const PRESETS: Record<string, Partial<Settings>> = {
 
 export type PathTracingStatus = "disabled" | "building" | "active" | "error";
 
-// ?preset=Performance | ?pt=0 | ?dpr=1 — cho phép mở bản nhẹ (tắt path tracing)
-// mà không phải chỉnh tay trong bảng settings.
+// ?preset=Performance | ?pt=0 | ?dpr=1 | ?time=12 | ?speed=0 — mở bản nhẹ hoặc ghim
+// khung giờ mà không cần chỉnh tay (`?speed=0` dừng vòng ngày/đêm).
 function querySettings(): Partial<Settings> {
   if (typeof window === "undefined") return {};
   const params = new URLSearchParams(window.location.search);
@@ -333,6 +333,10 @@ function querySettings(): Partial<Settings> {
   if (params.has("dpr") && Number.isFinite(dpr) && dpr > 0) out.dpr = dpr;
   const time = Number(params.get("time"));
   if (params.has("time") && Number.isFinite(time) && time >= 0 && time <= 24) out.time = time;
+  const speed = Number(params.get("speed"));
+  if (params.has("speed") && Number.isFinite(speed) && speed >= 0 && speed <= 2) {
+    out.daySpeed = speed;
+  }
   return out;
 }
 
@@ -357,112 +361,3 @@ export const useGame = create<Store>((set) => ({
   },
 }));
 
-export type Ctl =
-  | { k: keyof Settings; label: string; t: "bool" }
-  | { k: keyof Settings; label: string; t: "num"; min: number; max: number; step: number }
-  | { k: keyof Settings; label: string; t: "color" }
-  | { k: keyof Settings; label: string; t: "select"; opts: string[] };
-
-export const GROUPS: { name: string; ctl: Ctl[] }[] = [
-  {
-    name: "Ánh sáng",
-    ctl: [
-      { k: "time", label: "Giờ trong ngày", t: "num", min: 0, max: 24, step: 0.1 },
-      { k: "daySpeed", label: "Tốc độ trôi thời gian", t: "num", min: 0, max: 2, step: 0.05 },
-      { k: "sunIntensity", label: "Cường độ mặt trời", t: "num", min: 0, max: 6, step: 0.1 },
-      { k: "moonIntensity", label: "Cường độ mặt trăng", t: "num", min: 0, max: 2, step: 0.05 },
-      { k: "ambient", label: "Ánh sáng môi trường", t: "num", min: 0, max: 2, step: 0.05 },
-      { k: "scattering", label: "Tán xạ Rayleigh", t: "num", min: 0, max: 4, step: 0.1 },
-      { k: "mie", label: "Tán xạ Mie", t: "num", min: 0, max: 0.05, step: 0.001 },
-      { k: "exposure", label: "Phơi sáng", t: "num", min: 0.2, max: 3, step: 0.05 },
-    ],
-  },
-  {
-    name: "Bóng đổ",
-    ctl: [
-      { k: "shadows", label: "Bật bóng đổ", t: "bool" },
-      { k: "shadowRes", label: "Độ phân giải bóng", t: "num", min: 512, max: 4096, step: 512 },
-      { k: "shadowDistance", label: "Khoảng cách bóng", t: "num", min: 15, max: 80, step: 1 },
-      { k: "shadowSoftness", label: "Độ mềm bóng (PCF)", t: "num", min: 0, max: 8, step: 0.5 },
-    ],
-  },
-  {
-    name: "Nước",
-    ctl: [
-      { k: "water", label: "Bật nước", t: "bool" },
-      { k: "waveIntensity", label: "Độ mạnh sóng", t: "num", min: 0, max: 3, step: 0.05 },
-      { k: "waterOpacity", label: "Độ đục nước", t: "num", min: 0.1, max: 1, step: 0.05 },
-      { k: "reflection", label: "Độ phản chiếu", t: "num", min: 0, max: 2, step: 0.05 },
-      {
-        k: "waterResolution",
-        label: "Độ nét phản chiếu",
-        t: "num",
-        min: 128,
-        max: 1024,
-        step: 128,
-      },
-      { k: "waterSegments", label: "Chi tiết gợn sóng", t: "num", min: 16, max: 128, step: 16 },
-      { k: "waterColor", label: "Màu nước", t: "color" },
-      { k: "rainRipples", label: "Gợn sóng mưa", t: "bool" },
-    ],
-  },
-  {
-    name: "Bầu trời",
-    ctl: [
-      { k: "fog", label: "Sương mù", t: "bool" },
-      { k: "fogDensity", label: "Mật độ sương", t: "num", min: 0, max: 0.08, step: 0.001 },
-      { k: "clouds", label: "Mây", t: "bool" },
-      { k: "cloudDensity", label: "Mật độ mây", t: "num", min: 0, max: 1, step: 0.01 },
-      { k: "cloudSpeed", label: "Tốc độ mây", t: "num", min: 0, max: 5, step: 0.1 },
-      { k: "cloudHeight", label: "Độ cao mây", t: "num", min: 20, max: 90, step: 1 },
-      { k: "cloudBrightness", label: "Độ sáng mây", t: "num", min: 0.2, max: 2, step: 0.05 },
-      { k: "stars", label: "Bầu trời sao", t: "bool" },
-    ],
-  },
-  {
-    name: "Thời tiết",
-    ctl: [
-      { k: "weather", label: "Thời tiết", t: "select", opts: ["clear", "rain", "storm", "snow"] },
-      { k: "particleDensity", label: "Mật độ hạt", t: "num", min: 0, max: 1, step: 0.05 },
-      { k: "lightning", label: "Sấm sét (khi bão)", t: "bool" },
-    ],
-  },
-  {
-    name: "Thiên nhiên",
-    ctl: [
-      { k: "grassAnim", label: "Cỏ chuyển động", t: "bool" },
-      { k: "leafAnim", label: "Lá cây đung đưa", t: "bool" },
-      { k: "windStrength", label: "Sức gió", t: "num", min: 0, max: 2, step: 0.05 },
-      { k: "fireflies", label: "Đom đóm", t: "bool" },
-      { k: "torches", label: "Đuốc", t: "bool" },
-      { k: "torchFlicker", label: "Độ chập chờn đuốc", t: "num", min: 0, max: 1, step: 0.05 },
-    ],
-  },
-  {
-    name: "Hậu kỳ",
-    ctl: [
-      { k: "pathTracing", label: "Ray Tracing", t: "bool" },
-      { k: "ptResolutionScale", label: "Độ phân giải PT", t: "num", min: 0.5, max: 1, step: 0.05 },
-      { k: "ptMaxBounces", label: "Số tia gián tiếp", t: "num", min: 0, max: 6, step: 1 },
-      { k: "ptDenoiser", label: "Bộ khử nhiễu", t: "bool" },
-      { k: "bloom", label: "Bloom", t: "bool" },
-      { k: "bloomIntensity", label: "Cường độ bloom", t: "num", min: 0, max: 4, step: 0.05 },
-      { k: "ao", label: "Ambient Occlusion", t: "bool" },
-      { k: "aoIntensity", label: "Cường độ AO", t: "num", min: 0, max: 6, step: 0.1 },
-      { k: "godrays", label: "God Rays", t: "bool" },
-      { k: "dof", label: "Depth of Field", t: "bool" },
-      { k: "dofFocus", label: "Tiêu cự", t: "num", min: 0, max: 0.1, step: 0.001 },
-      { k: "chroma", label: "Chromatic Aberration", t: "bool" },
-      { k: "chromaAmount", label: "Độ lệch màu", t: "num", min: 0, max: 0.01, step: 0.0005 },
-      { k: "vignette", label: "Vignette", t: "bool" },
-      { k: "vignetteAmount", label: "Độ tối viền", t: "num", min: 0, max: 1, step: 0.05 },
-      { k: "grain", label: "Film Grain", t: "bool" },
-      { k: "grainAmount", label: "Độ hạt", t: "num", min: 0, max: 0.6, step: 0.01 },
-      { k: "tonemap", label: "Filmic Tonemapping", t: "bool" },
-      { k: "contrast", label: "Tương phản", t: "num", min: -0.5, max: 0.5, step: 0.01 },
-      { k: "saturation", label: "Bão hòa màu", t: "num", min: -1, max: 1, step: 0.01 },
-      { k: "hue", label: "Sắc độ", t: "num", min: -3.14, max: 3.14, step: 0.01 },
-      { k: "dpr", label: "Độ phân giải render", t: "num", min: 0.5, max: 2, step: 0.25 },
-    ],
-  },
-];
