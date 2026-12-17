@@ -638,9 +638,12 @@ export function World() {
     // The day clock runs in every mode: the ray tracer reads `sunDirection(s.time)`
     // from the store on each frame, so the sun rises and sets while it owns the
     // frame. Throttled to 20 Hz because `time` lives in the store and every write
-    // re-renders the scene graph.
+    // re-renders the scene graph. The clock accumulates the raw frame delta, not the
+    // movement `dt` (clamped to 50 ms for physics stability), otherwise a slow frame
+    // silently steals sun time and the cycle stretches instead of tracking the wall
+    // clock. 250 ms caps how far one stalled frame can jump the sun.
     if (g.daySpeed > 0) {
-      timeUpdate.current += dt;
+      timeUpdate.current += Math.min(dRaw, 0.25);
       if (timeUpdate.current >= 1 / 20) {
         g.set({ time: (g.time + timeUpdate.current * g.daySpeed) % 24 });
         timeUpdate.current = 0;
