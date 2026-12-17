@@ -210,68 +210,46 @@ struct Hit {
 float sunSoftness() {
   return tan(uSunRadius);
 }
-// Distance to the first solid voxel along a straight line, or -1.0 when nothing
-// blocks the path. The offsets are in world space and the traversal works in grid
-// space, so the origin is shifted here once for every caller.
-// The start point has to clear the surface's own voxel: dda tests the cell it enters,
-// so a ray that begins inside that voxel reports a hit at t = 0 and the point shades
-// as fully blocked. The bias along the light direction stays small, because every unit
-// of it lifts the whole shadow off the surface it belongs to and opens a bright seam
-// where a wall meets the ground.
-float traceVoxelShadowRay(vec3 worldOrigin, vec3 worldNormal, vec3 rayDir, float maxDistance) {
-  vec3 gridOrigin = worldOrigin - uGridOrigin;
-  ivec3 selfCell = ivec3(floor(worldOrigin - worldNormal * 0.05 - uGridOrigin));
-  vec3 ro = gridOrigin + worldNormal * 0.045 + rayDir * 0.004;
-  float maxT = maxDistance;
-  float traveled = 0.0;
-  for (int attempt = 0; attempt < 3; attempt++) {
-    float hitT; ivec3 cell; vec3 hitN; vec3 hitAlb;
-    if (!dda(ro, rayDir, maxT, hitT, cell, hitN, hitAlb)) return -1.0;
-    if (cell != selfCell) return hitT + traveled;
-    float advance = hitT + 1.05;
-    ro += rayDir * advance;
-    traveled += advance;
-    maxT -= advance;
-    if (maxT <= 0.0) return -1.0;
-  }
-  return -1.0;
-}
-
-// One centre ray plus four samples spread by the golden angle inside the sun's
-// angular disc. The five directions are fixed, so nothing reads the interpolated
-// distance field and no per-pixel hash jitters them: the shadow shape is the real
-// voxel silhouette and a flat surface cannot pick up spots. A blocker far from the
-// shaded point lifts the darkest value, which is what widens the penumbra.
+// One centre ray plus four fixed rim samples inside the sun's angular disc.
+// The start point has to clear the surface's own voxel: dda tests the cell it
+// enters, so a ray that begins inside that voxel reports a hit at t = 0 and the
+// point shades as fully blocked. The offset runs along the surface normal only,
+// and grows as the light grazes the surface, because at a shallow angle a small
+// normal offset still leaves the origin inside the slab the wall shares with the
+// plane it stands on -- that is what carves stripes into vertical faces. Nothing
+// shifts along the light ray: every unit of that slides the whole shadow off the
+// geometry that casts it and opens a bright seam where a wall meets the ground.
+// The five directions are fixed and the result is the raw occlusion ratio, so a
+// flat plane gets a flat value: no per-pixel jitter, and no distance-based lift
+// to grey out the dark side of a shadow.
 float softShadow(vec3 origin, vec3 normal, vec3 dir, float coneAngle, float maxDistance) {
+  float ndotl = max(dot(normal, dir), 0.0);
+  if (ndotl <= 0.001) return 0.0;
+
+  float bias = mix(0.085, 0.03, ndotl);
+  vec3 ro = origin + normal * bias - uGridOrigin;
+  ivec3 selfCell = ivec3(floor(origin - normal * 0.05 - uGridOrigin));
+
   vec3 tAxis, bAxis;
   orthonormalBasis(dir, tAxis, bAxis);
-  float radius = clamp(coneAngle, 0.005, 0.06);
+  float radius = clamp(coneAngle * 0.45, 0.002, 0.025);
 
   float lit = 0.0;
-  float blockDist = 0.0;
-  float blockers = 0.0;
+  float hitT; ivec3 cell; vec3 hitN; vec3 hitAlb;
 
-  for (int i = 0; i < 5; i++) {
-    vec3 sampleDir = dir;
-    if (i > 0) {
-      float fi = float(i);
-      float r = sqrt(fi / 5.0) * radius;
-      float theta = fi * 2.39996323;
-      sampleDir = normalize(dir + (tAxis * cos(theta) + bAxis * sin(theta)) * r);
-    }
-    float hit = traceVoxelShadowRay(origin, normal, sampleDir, maxDistance);
-    if (hit < 0.0) {
+  if (!dda(ro, dir, maxDistance, hitT, cell, hitN, hitAlb) || cell == selfCell) {
+    lit += 1.0;
+  }
+
+  for (int i = 0; i < 4; i++) {
+    float theta = float(i) * 1.57079632679 + 0.39269908169;
+    vec3 sampleDir = normalize(dir + (tAxis * cos(theta) + bAxis * sin(theta)) * radius);
+    if (!dda(ro, sampleDir, maxDistance, hitT, cell, hitN, hitAlb) || cell == selfCell) {
       lit += 1.0;
-    } else {
-      blockDist += hit;
-      blockers += 1.0;
     }
   }
 
-  float visibility = lit / 5.0;
-  float avgDist = blockers > 0.0 ? blockDist / blockers : 0.0;
-  float distSoften = clamp(avgDist / 18.0, 0.0, 1.0) * 0.25;
-  return mix(distSoften, 1.0, visibility);
+  return lit * 0.2;
 }
 
 Hit intersectScene(vec3 ro, vec3 rd) {
