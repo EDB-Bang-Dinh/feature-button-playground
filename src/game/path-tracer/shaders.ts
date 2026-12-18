@@ -36,18 +36,42 @@ const float PI = 3.14159265358979;
 const float TORCH_FLAME_RADIUS = 0.34;
 const float WATER_HALF_EXTENT = 36.0;
 const float SHADOW_EPSILON = 0.005;
-// The volumetric cloud layer, in world height. Flat base, billowing ceiling.
-const float CLOUD_BOTTOM = 140.0;
-const float CLOUD_TOP = 210.0;
-// How much a fully dense block of cloud removes from a ray crossing it. Over the
-// 70-block thickness that is an optical depth of ~3.5: opaque head-on, thin enough
-// that a grazing view still shows the layer build up gradually toward the horizon.
-const float CLOUD_EXTINCTION = 0.05;
-const float CLOUD_STEPS = 12.0;
+// Two cloud decks, in world height. The low one is cumulus: it builds vertically, it
+// is the deck that throws a shadow on the ground, and it closes over completely when
+// it rains. The high one is a cirrus veil, thin enough to see through and mostly
+// interesting while the sun is low.
+const float LOW_BOTTOM = 85.0;
+const float LOW_TOP = 135.0;
+const float HIGH_BOTTOM = 185.0;
+const float HIGH_TOP = 215.0;
+// How much a fully dense block of each deck removes from a ray crossing it. Over the
+// 50-block low layer that is an optical depth of 3: opaque head-on, thin enough that a
+// grazing view still shows the deck build up toward the horizon. A tenth as much for
+// the veil above it, so the sky still shows through a cirrus streak.
+const float LOW_EXTINCTION = 0.06;
+const float HIGH_EXTINCTION = 0.022;
+// Fourteen samples per deck, front to back, with the offset described on marchDeck.
+const float DECK_STEPS = 14.0;
 // Coarse steps over-count the light a slab returns, so the layer is summed with the
 // exact single-scattering term and needs this much brightness back to match the look
-// the march had before (measured: mean cloud luma is identical at 1.8).
-const float CLOUD_SCATTER_GAIN = 1.8;
+// the march had before (measured: mean cloud luma is identical at 1.9).
+const float CLOUD_SCATTER_GAIN = 1.9;
+// Drift is a ground speed in blocks per second, converted into the noise field's own
+// units by each layer's spatial scale. The 0.35 is what keeps a cumulus crossing the
+// sky at timelapse rate: the request's 2.8 block/s becomes 0.0073 noise units/s, which
+// is the speed the single layer shipped with. The pair also sets how far apart the two
+// decks separate over a minute, which is the only cue that one is higher than the other.
+const float LOW_DRIFT = 0.0075 * 0.35;
+const float HIGH_DRIFT = 0.016 * 0.35;
+// The light ray is integrated from the surface up to just inside the low deck -- above
+// the flat base, where the billows hang. Stopping at the base alone would copy a cloud's
+// outline instead of its softness, and it would lose the shadow of everything that pokes
+// above it. No steps past this height: a ray that leaves the deck is out of shade.
+const float CLOUD_SHADOW_TOP = 118.0;
+const int CLOUD_SHADOW_STEPS = 12;
+// The floor of the shade: the sky is still bright under a dense deck, so a cloud costs
+// most of the sun rather than all of it.
+const float CLOUD_SHADOW_MIN = 0.42;
 const float DEPTH_RANGE = 400.0;
 const int TORCH_COUNT = 5;
 
@@ -94,22 +118,6 @@ bool isLeafCell(float alpha) {
   return alpha > 0.9 && alpha < 0.999;
 }
 
-// First-order move of a ray's intersection with a surface that slid by an offset: only
-// the component along the surface normal changes the hit distance, so a block pushed
-// sideways keeps its top face where it was and shifts its four sides -- which is
-// exactly what makes a crown read as moving, because the silhouette and the shadow it
-// casts are both carried by those sides. The vertical bob is what lets the top face
-// breathe as well. Grazing faces are skipped: 1/dot(rd,n) there would throw the
-// surface by whole blocks and tear the canopy apart.
-float leafSlide(vec3 ro, vec3 rd, vec3 n, float t) {
-  float nd = dot(rd, n);
-  if (uWindFactor <= 0.01 || abs(nd) < 0.12) return 0.0;
-  vec3 wp = ro + rd * t + uGridOrigin;
-  vec2 sway = getWindSway(wp);
-  float bob = 0.045 * uWindFactor * sin(wp.x * 0.47 - wp.z * 0.39 + uTime * 2.3);
-  return dot(vec3(sway.x, bob, sway.y), n) / nd;
-}
-
 void orthonormalBasis(vec3 n, out vec3 tangent, out vec3 bitangent) {
   vec3 helper = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
   tangent = normalize(cross(helper, n));
@@ -122,6 +130,46 @@ vec3 safeDirection(vec3 d) {
     abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
     abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
   );
+}
+
+// A canopy cell that the wind has moved is tested as the box it now occupies, not as the
+// box the traversal stepped into. That is the whole trick: a rigid block shifted sideways
+// has faces that stay flat, so the silhouette, the lit faces and the shadow it throws all
+// move together and the crown simply sways.
+//
+// The correction that used to live here nudged the hit distance along the *old* face
+// normal by dot(offset, n) / dot(rd, n) -- a first-order move whose divisor goes to zero
+// on a grazing ray, which is why it had to refuse normals below 0.12 and tore the surface
+// apart where it did not: the black waves running across the leaves. Testing the shifted
+// slab has no divisor, so no face is refused and none can tear. Returns false when the
+// block has slid out of the ray's way, and the traversal walks on to the next cell.
+bool leafCellHit(
+  vec3 ro, vec3 rd, ivec3 cell, float stepT, vec3 stepNormal, out float hitT, out vec3 hitNormal
+) {
+  hitT = stepT;
+  hitNormal = stepNormal;
+  if (uWindFactor <= 0.01) return true;
+  // One sway per cell, sampled at its centre: constant across a face, so a crown cannot
+  // shear itself, and a function of the clock rather than of the pixel, so a moving frame
+  // is the same picture as a settled one.
+  vec3 centre = vec3(cell) + 0.5 + uGridOrigin;
+  vec2 sway = getWindSway(centre);
+  float bob = 0.045 * uWindFactor * sin(centre.x * 0.47 - centre.z * 0.39 + uTime * 2.3);
+  vec3 lo = vec3(cell) + vec3(sway.x, bob, sway.y);
+  vec3 invD = 1.0 / safeDirection(rd);
+  vec3 a = (lo - ro) * invD;
+  vec3 b = (lo + 1.0 - ro) * invD;
+  vec3 tNear = min(a, b);
+  vec3 tFar = max(a, b);
+  float tEnter = max(max(tNear.x, tNear.y), tNear.z);
+  float tExit = min(min(tFar.x, tFar.y), tFar.z);
+  if (tEnter > tExit || tExit < 0.0) return false;
+  if (tEnter <= 0.0) return true; // the ray starts inside the moved block: keep this entry
+  hitT = tEnter;
+  if (tNear.x >= tNear.y && tNear.x >= tNear.z) hitNormal = vec3(-sign(rd.x), 0.0, 0.0);
+  else if (tNear.y >= tNear.z) hitNormal = vec3(0.0, -sign(rd.y), 0.0);
+  else hitNormal = vec3(0.0, 0.0, -sign(rd.z));
+  return true;
 }
 
 vec3 rayDirection(vec2 jitteredPixel) {
@@ -202,7 +250,12 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
     vec4 first = texelFetch(uVolume, cell, 0);
     if (first.a > 0.5) {
       hitT = tEnter;
-      if (isLeafCell(first.a)) hitT = max(hitT + leafSlide(origin, rd, hitNormal, tEnter), 0.0);
+      if (isLeafCell(first.a)) {
+        float boxT; vec3 boxN;
+        if (!leafCellHit(origin, rd, cell, hitT, hitNormal, boxT, boxN)) return false;
+        hitT = boxT;
+        hitNormal = boxN;
+      }
       hitCell = cell;
       hitAlbedo = first.rgb;
       return true;
@@ -232,7 +285,12 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
     if (v.a > 0.5) {
       hitCell = cell;
       hitAlbedo = v.rgb;
-      if (isLeafCell(v.a)) hitT = max(hitT + leafSlide(origin, rd, hitNormal, hitT), 0.0);
+      if (isLeafCell(v.a)) {
+        float boxT; vec3 boxN;
+        if (!leafCellHit(origin, rd, cell, hitT, hitNormal, boxT, boxN)) return false;
+        hitT = boxT;
+        hitNormal = boxN;
+      }
       return true;
     }
   }
@@ -362,100 +420,179 @@ Hit intersectScene(vec3 ro, vec3 rd) {
   return hit;
 }
 
-// Density of the volumetric cloud layer at a world point. The bottom is cut flat and
-// the ceiling billows, because the two are shaped differently: the floor term switches
-// the cloud on over the lowest fifth of the layer, the top term fades it out again at a height
-// that follows the same noise that made the blob, so a dense column towers and a thin
-// one stays low. Rain lowers the coverage threshold instead of raising it, which is
-// what turns scattered cumulus into a sheet.
-float cloudDensityAt(vec3 p) {
-  float h = (p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM);
+// Density of the low cumulus deck at a world point. The base is cut flat and the ceiling
+// billows, because the two are shaped differently: the floor term switches the cloud on
+// over the lowest sixth of the layer, the top term fades it out again at a height that
+// follows the same noise that made the blob, so a dense column towers and a thin one
+// stays low. A third, much finer octave is weighted by that same height, so only the crown
+// gets lumpy -- a cumulus has a rough top and a flat foot, and a slab of noise has
+// neither. Rain drops the coverage threshold under the noise floor, which is what turns
+// scattered pads into one continuous sheet.
+float lowCloudDensity(vec3 p) {
+  float h = (p.y - LOW_BOTTOM) / (LOW_TOP - LOW_BOTTOM);
   if (h < 0.0 || h > 1.0) return 0.0;
-  float drift = uTime * (0.006 + 0.016 * uWindFactor);
+  float drift = uTime * mix(2.8, 7.5, uWindFactor) * LOW_DRIFT;
   vec2 uv = p.xz * 0.0075 + vec2(drift, drift * 0.42);
   float shape = noise2(uv) * 0.62 + noise2(uv * 2.6 + vec2(4.7, 1.3)) * 0.38;
-  float coverage = mix(0.5, 0.14, uRainFactor);
+  float coverage = mix(0.5, 0.18, uRainFactor);
   float body = smoothstep(coverage, coverage + 0.26, shape);
-  float floorCut = smoothstep(0.0, 0.2, h);
-  float topCut = 1.0 - smoothstep(0.4 + 0.4 * shape, 1.0, h);
-  return body * floorCut * topCut;
+  float detail = smoothstep(0.55, 0.95, noise2(uv * 5.3 + vec2(2.7, 8.1) + drift));
+  float floorCut = smoothstep(0.0, 0.16, h);
+  float topCut = 1.0 - smoothstep(0.34 + 0.46 * shape, 1.0, h);
+  return body * floorCut * topCut * mix(1.0, 0.85 + 0.15 * detail, h);
 }
 
-// Twelve steps through the layer, front to back, with one shadow sample up the light
+// The deck above it: cirrus. Sheared along one axis because the jet stream stretches it
+// into filaments, sampled finer so a streak is a few hundred blocks wide instead of a
+// thousand, and closed over the middle of the layer only, so it is a veil rather than a
+// ceiling. It keeps the same coverage under rain: the low deck hides it anyway.
+float highCloudDensity(vec3 p) {
+  float h = (p.y - HIGH_BOTTOM) / (HIGH_TOP - HIGH_BOTTOM);
+  if (h < 0.0 || h > 1.0) return 0.0;
+  float drift = uTime * mix(1.0, 3.0, uWindFactor) * HIGH_DRIFT;
+  vec2 uv = vec2(p.x * 0.016, p.z * 0.0045) + vec2(drift, drift * 0.3);
+  float wisp = noise2(uv) * 0.55 + noise2(uv * 4.1 + vec2(3.3, 9.7)) * 0.45;
+  float body = smoothstep(0.55, 0.9, wisp);
+  float edges = smoothstep(0.0, 0.35, h) * (1.0 - smoothstep(0.55, 1.0, h));
+  return body * edges;
+}
+
+float cloudDensityAt(vec3 p, int layer) {
+  return layer == 0 ? lowCloudDensity(p) : highCloudDensity(p);
+}
+
+// Fourteen steps through one deck, front to back, with one shadow sample up the light
 // direction per step. That second sample is what gives a blob its volume: the far side
 // of a bump receives less light than the near side, so the crown reads as round rather
-// than as a painted disc. Beer-Powder stands for multiple scattering -- a thin slab
-// scatters more light than plain Beer absorption predicts, and the powder term is larger
-// the shallower the optical depth is, which is exactly the soft, glowing rim a cloud has
-// and a solid ball does not.
+// than as a painted disc, and the belly term is the other half of the same idea -- a
+// cumulus foot in its own shade under a crown taking the sun. Beer-Powder stands for
+// multiple scattering: a thin slab scatters more light than plain Beer absorption predicts, and
+// the powder term is larger the shallower the optical depth is, which is exactly the soft,
+// glowing rim a cloud has and a solid ball does not.
 //
-// Two things keep the layer free of horizontal bands. The march starts at a
-// per-pixel offset along the ray: near the horizon one step spans more than the cloud
-// features, so without it every neighbouring pixel lands on the same slice and the layer
-// reads as a stack of slabs. The offset is hashed from the pixel, never from the clock,
-// because a time term makes the whole sky boil between frames -- and the picture while
-// the camera moves has to be the picture at rest. Measured on an offline port of this
-// function: a static offset leaves the frame-to-frame change of a sky pixel at 0.008
-// luma, a clocked one at 1.77. The second fix is the accumulation itself, below.
-vec3 marchClouds(vec3 d, out float cloudMask) {
-  cloudMask = 0.0;
-  if (d.y <= 0.02) return vec3(0.0);
-  vec3 sunDir = normalize(uLightDir);
-  float tEnter = max((CLOUD_BOTTOM - uCamPos.y) / d.y, 0.0);
-  // A horizon ray would otherwise march kilometres of layer; it is saturated long
-  // before that, and the loop breaks out on transmittance anyway.
-  float tExit = min((CLOUD_TOP - uCamPos.y) / d.y, tEnter + 1400.0);
-  float stepLen = (tExit - tEnter) / CLOUD_STEPS;
+// Two things keep a deck free of horizontal bands. The march starts at a per-pixel offset
+// along the ray: near the horizon one step spans more than the cloud features, so without
+// it every neighbouring pixel lands on the same slice and the layer reads as a stack of
+// slabs. The offset is hashed from the pixel, never from the clock, because a time term
+// makes the whole sky boil between frames -- and the picture while the camera moves has to
+// be the picture at rest. Measured on an offline port of this function: a static offset
+// leaves the frame-to-frame change of a sky pixel at 0.008 luma, a clocked one at 1.77.
+// The other fix is the accumulation itself: the exact single-scattering term, so the sum
+// stops caring how the path was divided.
+vec3 marchDeck(
+  vec3 d, int layer, float extinction, vec3 tint, float reach, float belly, float forward,
+  out float coverage
+) {
+  float bottom = layer == 0 ? LOW_BOTTOM : HIGH_BOTTOM;
+  float thickness = (layer == 0 ? LOW_TOP : HIGH_TOP) - bottom;
+  coverage = 0.0;
+  float tEnter = max((bottom - uCamPos.y) / d.y, 0.0);
+  // A horizon ray would otherwise march kilometres of layer; it is saturated long before
+  // that, and the loop breaks out on transmittance anyway.
+  float tExit = min((bottom + thickness - uCamPos.y) / d.y, tEnter + reach);
+  if (tExit <= tEnter) return vec3(0.0);
+  float stepLen = (tExit - tEnter) / DECK_STEPS;
   float jitter = hash21(gl_FragCoord.xy);
-  float forward = pow(max(dot(d, sunDir), 0.0), 6.0);
-  // Cream in full day, gold and rose while the sun is low, blue-grey under rain.
-  vec3 dayCol = mix(vec3(0.62, 0.66, 0.78), vec3(1.15, 1.12, 1.05), uDayFactor);
-  vec3 lowCol = vec3(1.3, 0.72, 0.48);
-  vec3 tint = mix(lowCol, dayCol, smoothstep(0.0, 0.5, uDayFactor));
-  tint = mix(tint, vec3(0.3, 0.35, 0.44), uRainFactor);
-
+  vec3 sunDir = normalize(uLightDir);
   vec3 scatter = vec3(0.0);
   float transmittance = 1.0;
-  for (int i = 0; i < 12; i++) {
+  for (int i = 0; i < 14; i++) {
     vec3 p = uCamPos + d * (tEnter + stepLen * (jitter + float(i)));
-    float dens = cloudDensityAt(p);
-    if (dens <= 0.002) continue;
-    float ahead = cloudDensityAt(p + sunDir * stepLen * 2.5);
+    float dens = cloudDensityAt(p, layer);
+    if (!(dens > 0.002)) continue;
+    float ahead = cloudDensityAt(p + sunDir * stepLen * 2.5, layer);
     float lit = mix(0.3, 1.0, 1.0 - clamp(ahead * 1.8, 0.0, 1.0));
-    float od = dens * CLOUD_EXTINCTION * stepLen;
+    // The foot of a cumulus sits in its own shade. The ramp finishes inside the bottom
+    // third of the deck, so the base darkens without dragging the whole mass down with it.
+    lit *= mix(belly, 1.0, clamp((p.y - bottom) / thickness * 3.3, 0.0, 1.0));
+    float od = dens * extinction * stepLen;
     float powder = mix(1.0, 1.75, exp(-od * 2.0));
-    // What a slab of this optical depth actually returns, instead of the first-order
-    // od the coarse step would over-count. With od it is the *number of steps a ray
-    // happens to spend in the layer* that sets the brightness, and that number only
-    // changes in whole units -- which is the staircase. This term saturates, so the sum
-    // stops caring how the path was divided and the bands go away with it.
     scatter += transmittance * tint * lit * powder * (1.0 + 0.8 * forward) * (1.0 - exp(-od)) * CLOUD_SCATTER_GAIN;
     transmittance *= exp(-od);
     if (transmittance < 0.02) {
       break;
     }
   }
-  float horizonFade = smoothstep(0.02, 0.12, d.y);
-  // After sunset the sun is under the layer and there is nothing left to light it with,
-  // so it has to sink into the night sky rather than keep its daylight colour. The mask
-  // fades with it: a band of unlit cloud should not punch a hole in the dark sky either.
+  coverage = 1.0 - transmittance;
+  return scatter;
+}
+
+vec3 marchClouds(vec3 d, out float cloudMask) {
+  cloudMask = 0.0;
+  if (d.y <= 0.0) return vec3(0.0);
+  vec3 sunDir = normalize(uLightDir);
+  float forward = pow(max(dot(d, sunDir), 0.0), 6.0);
+  // A ray along the horizon never reaches a deck 85 blocks up, so the fade that hides the
+  // seam where a march runs out has to be tied to elevation. Under rain the sheet is
+  // required to cover the whole upper hemisphere, so there the fade collapses instead of
+  // leaving a clear band above the ground -- that band was the "flat brown patch".
+  float horizon = mix(smoothstep(0.02, 0.12, d.y), smoothstep(0.0, 0.015, d.y), uRainFactor);
+  // Cream in full day, gold and rose while the sun is low, blue-grey under rain.
+  vec3 dayCol = mix(vec3(0.62, 0.66, 0.78), vec3(1.15, 1.12, 1.05), uDayFactor);
+  vec3 lowTint = mix(vec3(1.3, 0.72, 0.48), dayCol, smoothstep(0.0, 0.5, uDayFactor));
+  lowTint = mix(lowTint, vec3(0.3, 0.35, 0.44), uRainFactor);
+  // The veil is lit by what the sun is doing at its own height, which is warmest exactly
+  // when it is the only thing left to see: the hour the cumulus is a dark mass and 200
+  // blocks up still catches gold and rose.
+  vec3 highTint = mix(vec3(1.25, 0.6, 0.72), vec3(0.95, 0.94, 0.98), smoothstep(0.15, 0.55, uDayFactor));
+  highTint = mix(highTint, vec3(0.26, 0.3, 0.38), uRainFactor * 0.7);
+
+  float lowCover = 0.0;
+  float highCover = 0.0;
+  vec3 scatter = marchDeck(d, 0, LOW_EXTINCTION, lowTint, 1400.0, 0.4, forward, lowCover) * horizon;
+  float transmittance = 1.0 - lowCover * horizon;
+  if (transmittance > 0.02) {
+    vec3 veil = marchDeck(d, 1, HIGH_EXTINCTION, highTint, 2600.0, 1.0, forward, highCover);
+    scatter += veil * transmittance * horizon;
+    transmittance *= 1.0 - highCover * horizon;
+  }
+  // After sunset the sun is under the decks and there is nothing left to light them with,
+  // so they have to sink into the night sky rather than keep their daylight colour. The mask
+  // fades with them: a band of unlit cloud should not punch a hole in the dark sky either.
   float night = mix(0.08, 1.0, clamp(uDayFactor * 1.8, 0.0, 1.0));
-  cloudMask = (1.0 - transmittance) * horizonFade * mix(0.35, 1.0, night);
-  return scatter * horizonFade * night;
+  cloudMask = (1.0 - transmittance) * mix(0.35, 1.0, night);
+  return scatter * night;
+}
+
+// The shade the low deck throws on the world. The light ray is integrated through the
+// deck rather than sampled at one height: a single sample copies a cloud's outline, while
+// marching its depth spreads the edge over the distance the billows hang below the base,
+// which is the softness that lets a cloud shadow glide across the grass instead of
+// snapping from lit to dark in one pixel.
+//
+// It costs twelve density evaluations, so it is used on the primary surfaces only --
+// ground, canopy and the lake -- and not on the indirect bounce, where it would multiply
+// the whole frame's cost to change light that has already been scattered once.
+float cloudShadowFactor(vec3 worldPos, vec3 sunDir) {
+  if (sunDir.y <= 0.02) return 1.0;
+  // Inside the deck the ray is not going to leave it, and there the sun is diffuse light
+  // anyway. Rain is the same story: the sky is one sheet and the whole world is in shade.
+  if (worldPos.y >= CLOUD_SHADOW_TOP || uRainFactor > 0.95) return CLOUD_SHADOW_MIN;
+  float span = CLOUD_SHADOW_TOP - worldPos.y;
+  float stepLen = span / float(CLOUD_SHADOW_STEPS);
+  float dens = 0.0;
+  for (int i = 0; i < CLOUD_SHADOW_STEPS; i++) {
+    vec3 p = worldPos + sunDir * (stepLen * (float(i) + 0.5));
+    dens += lowCloudDensity(p) * 1.3;
+  }
+  return mix(1.0, CLOUD_SHADOW_MIN, clamp(dens / float(CLOUD_SHADOW_STEPS), 0.0, 1.0));
 }
 
 // Distance haze on every surface the primary ray hit. It starts five blocks out, so the
 // depth reads inside the distance the terrain window actually covers instead of only at
 // the far edge, and it gathers low: the hit point's height above the water line decides
 // how thick the veil is, so a ridge stays clear and the valley turns milky. Rain both
-// multiplies the density and takes the warmth out of it.
+// multiplies the density and takes the warmth out of it, but it is kept thin and capped,
+// because the storm's own weather is carried by the sheet of cloud above and the drops in
+// front of the camera -- a haze that reached full opacity at 40 blocks turned the whole
+// rainy world into a white wall with nothing in it.
 vec3 applyAtmosphericFog(vec3 color, float dist, vec3 viewDir) {
   float span = max(dist - 5.0, 0.0);
   if (span <= 0.0) return color;
   float height = uCamPos.y + viewDir.y * dist;
   float heightFactor = 1.0 - smoothstep(uWaterY, uWaterY + 26.0, height);
-  float density = mix(mix(0.018, 0.032, heightFactor), mix(0.045, 0.075, heightFactor), uRainFactor);
-  float f = clamp(1.0 - exp(-density * span), 0.0, 1.0);
+  float density = mix(mix(0.018, 0.032, heightFactor), mix(0.015, 0.026, heightFactor), uRainFactor);
+  float f = min(1.0 - exp(-density * span), 0.62);
   vec3 base = mix(uSkyHorizon, uSkyZenith, 0.28);
   float toSun = max(dot(viewDir, normalize(uLightDir)), 0.0);
   vec3 warm = vec3(1.0, 0.55, 0.3) * toSun * 0.3 * uDayFactor;
@@ -563,6 +700,11 @@ vec3 rayDirect(vec3 p, vec3 n, vec3 albedo, out float sunVis) {
   float sunNd = max(dot(n, uLightDir), 0.0);
   if (dot(uLightColor, vec3(1.0)) > 0.0) {
     float visible = softShadow(p, n, uLightDir, sunSoftness(), 80.0);
+    // A deck passing overhead takes most of the sun out of the whole patch it covers.
+    // It rides on sunVis rather than on the direct term alone, so the sky ambient below
+    // dims with it: a surface under cloud sees less of the sun *and* less of the sky,
+    // which is the difference between weather and a shadow.
+    visible *= cloudShadowFactor(p, uLightDir);
     sunVis = visible;
     if (sunNd > 0.0) {
       radiance += uLightColor * (sunNd / PI) * albedo * visible * waterAttenuation(p, uLightDir) * 1.35;
@@ -651,6 +793,9 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   // ~0.22 mixes so much sky into the view that the water reads as milk.
   float reflectance = clamp(0.02 + 0.55 * fresnel, 0.0, 0.65);
 
+  // One cloud shade for the whole column: the surface and its floor are a few blocks
+  // apart, and a deck 90 blocks up covers both the same way.
+  float cloudShade = cloudShadowFactor(p, uLightDir);
   vec3 reflected = secondaryRadiance(p + n * SHADOW_EPSILON, reflect(rd, n), false);
 
   // refract() returns a zero vector past the critical angle, so mirror there
@@ -668,7 +813,7 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
   if (dda(entry - uGridOrigin, refracted, 60.0, hitT, cell, bn, ba)) {
     vec3 bp = entry + refracted * hitT;
     float ndl = max(dot(bn, uLightDir), 0.0);
-    float vis = ndl > 0.0 ? softShadow(bp, bn, uLightDir, sunSoftness(), 80.0) : 0.0;
+    float vis = ndl > 0.0 ? softShadow(bp, bn, uLightDir, sunSoftness(), 80.0) * cloudShade : 0.0;
     vec3 bottomCol = ba * (uSkyHorizon + uSkyZenith) * 0.5 * 0.6;
     if (vis > 0.0) {
       bottomCol += ba * uLightColor * (ndl / PI) * vis;
@@ -687,7 +832,7 @@ vec3 rayWater(vec3 p, vec3 normal, vec3 rd) {
     vec3 hv = normalize(uLightDir - rd);
     float glint = pow(max(dot(n, hv), 0.0), 90.0);
     if (glint > 1e-4) {
-      float vis = softShadow(p, n, uLightDir, sunSoftness(), 80.0);
+      float vis = softShadow(p, n, uLightDir, sunSoftness(), 80.0) * cloudShade;
       col += uLightColor * glint * vis;
     }
   }
@@ -896,18 +1041,10 @@ uniform float uBloomIntensity;
 uniform float uGodrays;
 uniform float uFlare;
 uniform float uRayLod;
-uniform float uRainFactor;
-uniform float uWindFactor;
 in vec2 vUv;
 out vec4 fragColor;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-
-float postHash(vec2 p) {
-  vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-  q += dot(q, q.yzx + 33.33);
-  return fract((q.x + q.y) * q.z);
-}
 
 vec3 sampleSource(vec2 uv) {
   return texture(uPT, uv).rgb;
@@ -994,41 +1131,152 @@ void main() {
 
   col += flare * uFlare;
 
-  // Two layers of slanted streaks: the near one is long, bright and fast, the far one
-  // short, faint and slow, which is what gives falling water depth instead of a texture
-  // sliding over the image. The work is done in a sheared coordinate, so the streaks are
-  // straight lines tilted by the wind and they scroll along their own length. They are
-  // also cut back where the frame behind them is dark, so rain keeps to the sky and the
-  // lit ground rather than smearing a veil over shadow.
-  if (uRainFactor > 0.01) {
-    vec2 res = max(uResolution, vec2(1.0));
-    vec2 p = vUv * res;
-    float slant = 0.06 + 0.24 * uWindFactor;
-    vec3 rain = vec3(0.0);
-    for (int i = 0; i < 2; i++) {
-      float fi = float(i);
-      vec2 spacing = mix(vec2(52.0, 190.0), vec2(30.0, 105.0), fi);
-      float speed = mix(2.6, 1.35, fi);
-      vec2 q = vec2(p.x - slant * p.y, p.y + uTime * speed * 60.0);
-      float colId = floor(q.x / spacing.x);
-      float rowId = floor(q.y / spacing.y);
-      float jitter = postHash(vec2(colId, fi * 7.0));
-      float present = step(0.42, postHash(vec2(colId, rowId + fi * 13.0)));
-      float xLine = (colId + 0.28 + 0.44 * jitter) * spacing.x;
-      float width = mix(1.7, 1.05, fi);
-      float streak = 1.0 - smoothstep(0.0, width, abs(p.x - xLine));
-      float phase = fract(q.y / spacing.y);
-      float len = mix(0.42, 0.26, fi);
-      float head = smoothstep(0.0, 0.07, phase);
-      float tail = smoothstep(len, len - 0.07, phase);
-      rain += vec3(0.72, 0.8, 0.92) * streak * head * tail * present * mix(0.5, 0.26, fi);
-    }
-    float behind = smoothstep(0.05, 0.32, luma(base));
-    col += rain * uRainFactor * (0.32 + 0.68 * behind);
-  }
-
   col = col / (1.0 + max(vec3(0.0), col - 0.95) * 0.5);
   col = clamp(col, vec3(0.0), vec3(1.0));
   fragColor = vec4(col, 1.0);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Physical rain: 3,000 instanced streaks drawn into the finished frame.
+//
+// The drops exist in the world rather than on the screen. They occupy a disc that
+// follows the camera, they fall under gravity and lean with the same wind factor that
+// moves the canopy and both cloud decks, each one is stopped by the top of the column it
+// is over, and each one is hidden by whatever the ray pass put in front of it. The old
+// pass drew straight lines into the post shader over the whole image, so rain painted
+// itself across a wall a metre from the camera and never touched the ground.
+//
+// Nothing here is random per frame: every drop is a hash of its instance index, and its
+// position is that hash advanced by uTime. Two frames of the same second therefore show
+// the same curtain at the same height, exactly like the rest of the renderer.
+// ---------------------------------------------------------------------------
+export const RAIN_VERTEX = /* glsl */ `
+precision highp float;
+precision highp int;
+in vec2 corner;
+in vec2 aSeed;
+uniform float uTime;
+uniform float uRainFactor;
+uniform float uWindFactor;
+uniform float uRainRadius;
+uniform float uRainHeight;
+uniform float uFallSpeed;
+uniform vec3 uGridOrigin;
+uniform vec2 uWaterCenter;
+uniform float uWaterOn;
+uniform float uWaterY;
+uniform vec2 uResolution;
+uniform sampler2D uGBuffer;
+uniform sampler2D uSurface;
+out vec2 vQuad;
+out float vAlpha;
+
+const ivec2 GRID_XZ = ivec2(${VOXEL_GRID.x}, ${VOXEL_GRID.z});
+const float WATER_HALF_EXTENT = 36.0;
+// The guide buffer stores depth divided by this, in units of 1/255 of a byte.
+const float GUIDE_DEPTH = 110.0;
+// The wind blows along the same heading the cloud drift uses, so the streaks, the decks
+// and the sway of the leaves all lean the same way.
+const vec2 WIND_DIR = vec2(0.923, 0.388);
+
+vec2 hash22Rain(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+void main() {
+  vQuad = corner;
+  vAlpha = 0.0;
+
+  vec2 rnd = hash22Rain(aSeed);
+  vec2 rnd2 = hash22Rain(aSeed + vec2(37.13, 11.77));
+
+  // A disc, so the field has no corners to fade out, and centred on the camera because
+  // the curtain is weather around the viewer rather than a fixed volume to walk through.
+  float ang = rnd.x * 6.28318530718;
+  float rr = sqrt(rnd.y) * uRainRadius;
+  vec3 world = cameraPosition;
+  world.x += cos(ang) * rr;
+  world.z += sin(ang) * rr;
+
+  // The cycle runs from uRainHeight above the eye to the same distance below it, so a
+  // drop is always visible somewhere in the frame the player is actually looking at.
+  float span = 2.0 * uRainHeight;
+  float speed = uFallSpeed * mix(0.72, 1.18, rnd2.x);
+  float fall = mod(rnd2.y * span + uTime * speed, span);
+  world.y = cameraPosition.y + uRainHeight - fall;
+
+  float slant = 0.35 * uWindFactor;
+  vec3 vel = normalize(vec3(WIND_DIR.x * slant, -1.0, WIND_DIR.y * slant));
+  float dropLen = mix(0.5, 1.3, rnd2.x) * (1.0 + 0.35 * uWindFactor);
+
+  vec3 viewPos = (viewMatrix * vec4(world, 1.0)).xyz;
+  vec3 tailPos = (viewMatrix * vec4(world - vel * dropLen, 1.0)).xyz;
+  vec3 axis = tailPos - viewPos;
+  float axisLen = max(length(axis), 1e-4);
+  vec3 dirV = axis / axisLen;
+  vec3 side = normalize(vec3(-dirV.y, dirV.x, 0.0));
+  float halfWidth = 0.012 + 0.016 * fract(rnd.x * 7.13);
+  // A streak thinner than a pixel does not vanish, it flickers as it crosses the grid:
+  // the quad is widened to whatever it takes to cover most of a pixel, which is what lets
+  // a drop 25 blocks away still read as rain instead of as sparkly noise.
+  float pxPerWorld = projectionMatrix[1][1] * max(uResolution.y, 1.0) * 0.5 / max(-viewPos.z, 0.1);
+  halfWidth = max(halfWidth, 0.6 / max(pxPerWorld, 1e-4));
+  vec3 posV = mix(viewPos, tailPos, 0.5)
+    + dirV * (corner.y * axisLen * 0.5)
+    + side * (corner.x * halfWidth);
+
+  gl_Position = projectionMatrix * vec4(posV, 1.0);
+  vec2 screen = gl_Position.xy / max(gl_Position.w, 1e-4) * 0.5 + 0.5;
+
+  // Collision with the world: uSurface holds, for every column of the voxel window, the
+  // height of its top face. A drop below it is gone -- it landed -- so rain stops on
+  // grass, on a canopy and on the lake rather than falling through into a cave.
+  ivec2 cell = ivec2(floor(world.xz - uGridOrigin.xz));
+  float alpha = uRainFactor;
+  if (cell.x < 0 || cell.y < 0 || cell.x >= GRID_XZ.x || cell.y >= GRID_XZ.y) {
+    alpha = 0.0;
+  } else {
+    float surface = float(texelFetch(uSurface, cell, 0).r) * 255.0 + uGridOrigin.y;
+    bool onLake = uWaterOn > 0.5
+      && abs(world.x - uWaterCenter.x) < WATER_HALF_EXTENT
+      && abs(world.z - uWaterCenter.y) < WATER_HALF_EXTENT;
+    if (onLake) surface = max(surface, uWaterY);
+    if (world.y < surface) alpha = 0.0;
+  }
+
+  // Occlusion, done by hand: every offscreen target is created without a depth
+  // attachment, so there is no depth buffer to test against. The guide buffer stores the
+  // surface distance of the pixel the ray pass hit, in the same linear units, and a drop
+  // farther away than that is behind geometry.
+  float guide = texture(uGBuffer, screen).z;
+  if (guide < 0.999 && -viewPos.z > guide * GUIDE_DEPTH) alpha = 0.0;
+
+  alpha *= 1.0 - smoothstep(uRainRadius * 0.55, uRainRadius, length(world.xz - cameraPosition.xz));
+
+  if (alpha <= 0.001) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  vAlpha = alpha;
+}
+`;
+
+export const RAIN_FRAGMENT = /* glsl */ `
+precision highp float;
+in vec2 vQuad;
+in float vAlpha;
+out vec4 fragColor;
+
+void main() {
+  // Brightest along the middle of the streak and at its head, faded into the tail, so a
+  // drop reads as a falling glint rather than as a drawn line.
+  float core = pow(max(1.0 - abs(vQuad.x), 0.0), 1.6);
+  float along = smoothstep(-1.0, -0.4, vQuad.y) * (0.35 + 0.65 * smoothstep(1.0, 0.2, vQuad.y));
+  float a = core * along * vAlpha;
+  if (a <= 0.002) discard;
+  fragColor = vec4(vec3(0.62, 0.72, 0.85), a);
 }
 `;

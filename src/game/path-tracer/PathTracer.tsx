@@ -11,13 +11,21 @@ import {
   sunDirection,
   windowOrigin,
 } from "../terrain";
-import { VOXEL_GRID, buildVoxelDistanceField, buildVoxelWindow, gridOrigin } from "./voxel-volume";
+import {
+  VOXEL_GRID,
+  buildSurfaceMap,
+  buildVoxelDistanceField,
+  buildVoxelWindow,
+  gridOrigin,
+} from "./voxel-volume";
 import type { WindowReply, WindowRequest } from "./voxel-worker";
 import {
   DISPLAY_FRAGMENT,
   FULLSCREEN_VERTEX,
   GBUF_FRAGMENT,
   POST_FRAGMENT,
+  RAIN_FRAGMENT,
+  RAIN_VERTEX,
   RAY_FRAGMENT,
 } from "./shaders";
 
@@ -34,6 +42,32 @@ const TORCH_OFF = -1000;
 const WATER_ABSORB_SCALE = 0.015;
 const TORCH_COLOR = new THREE.Color(1, 0.45, 0.16);
 const QUAD_VERTICES = new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]);
+// Rain is a fixed curtain of 3,000 streaks inside a 28-block disc around the eye, each
+// one falling through a 48-block cycle. That is a third of what the fog covers, so the
+// near drops are the ones you read as rain while the sheet of cloud and the haze carry
+// the distance.
+const RAIN_DROPS = 3000;
+const RAIN_RADIUS = 28.0;
+const RAIN_HEIGHT = 24.0;
+const RAIN_FALL_SPEED = 26.0;
+// Two triangles per drop, as corner offsets in [-1, 1]: the quad is built in the vertex
+// shader so a streak can lean with the wind and still face the camera.
+const RAIN_CORNERS = new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]);
+const RAIN_QUAD_POSITIONS = new Float32Array(RAIN_CORNERS.length * 1.5);
+
+// Deterministic scatter of the curtain. A drop's identity has to survive from frame to
+// frame, and a pattern that changed between loads would be the same kind of bug as one
+// that changed between frames, so the seeds come from a hash rather than from a roll.
+function rainSeeds(): Float32Array {
+  const out = new Float32Array(RAIN_DROPS * 2);
+  for (let i = 0; i < RAIN_DROPS; i++) {
+    const a = Math.sin(i * 127.1) * 43758.5453;
+    const b = Math.sin((i + 31.7) * 269.5) * 18732.1137;
+    out[i * 2] = a - Math.floor(a);
+    out[i * 2 + 1] = b - Math.floor(b);
+  }
+  return out;
+}
 
 function disableRayTracing() {
   const state = useGame.getState();
@@ -111,6 +145,44 @@ class VoxelRayTracer {
     VOXEL_GRID.y,
     VOXEL_GRID.z,
   );
+
+  // Top face of every column of the window, one byte each. The rain pass stops a drop at
+  // it, which is the only way a particle knows where the ground is without walking the
+  // voxel grid: the drops are drawn by the rasterizer, not by the tracer.
+  private readonly surfaceMap = new THREE.DataTexture(
+    new Uint8Array(VOXEL_GRID.x * VOXEL_GRID.z * 4),
+    VOXEL_GRID.x,
+    VOXEL_GRID.z,
+  );
+
+  private readonly rainUniforms = {
+    uTime: { value: 0 },
+    uRainFactor: { value: 0 },
+    uWindFactor: { value: 0 },
+    uRainRadius: { value: RAIN_RADIUS },
+    uRainHeight: { value: RAIN_HEIGHT },
+    uFallSpeed: { value: RAIN_FALL_SPEED },
+    uGridOrigin: { value: new THREE.Vector3() },
+    uWaterCenter: { value: new THREE.Vector2() },
+    uWaterOn: { value: 1 },
+    uWaterY: { value: WATER_SURFACE_Y },
+    uResolution: { value: new THREE.Vector2(1, 1) },
+    uGBuffer: { value: null as THREE.Texture | null },
+    uSurface: { value: this.surfaceMap },
+  };
+
+  private readonly rainMaterial = new THREE.ShaderMaterial({
+    uniforms: this.rainUniforms,
+    vertexShader: RAIN_VERTEX,
+    fragmentShader: RAIN_FRAGMENT,
+    glslVersion: THREE.GLSL3,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  private readonly rainGeometry = new THREE.InstancedBufferGeometry();
+  private readonly rainScene: THREE.Scene;
 
   private readonly worker: Worker;
   private requestSeq = 0;
@@ -209,8 +281,6 @@ class VoxelRayTracer {
     uBloomIntensity: { value: 0.4 },
     uGodrays: { value: 1 },
     uFlare: { value: 1 },
-    uRainFactor: { value: 0 },
-    uWindFactor: { value: 0 },
   };
 
   private readonly post = new THREE.ShaderMaterial({
@@ -240,6 +310,7 @@ class VoxelRayTracer {
     const built = buildVoxelWindow(this.originX, this.originZ);
     (this.volume.image as { data: Uint8Array }).data = built.volume;
     (this.distField.image as { data: Uint16Array }).data = buildVoxelDistanceField(built.solid);
+    (this.surfaceMap.image as { data: Uint8Array }).data = buildSurfaceMap(built.solid);
     this.applyTorches([]);
     this.traceUniforms.uGridOrigin.value.copy(gridOrigin(this.originX, this.originZ));
     this.traceUniforms.uWaterCenter.value.set(this.originX + WINDOW / 2, this.originZ + WINDOW / 2);
@@ -258,6 +329,28 @@ class VoxelRayTracer {
     this.distField.generateMipmaps = false;
     this.distField.unpackAlignment = 1;
     this.distField.needsUpdate = true;
+    this.surfaceMap.format = THREE.RGBAFormat;
+    this.surfaceMap.type = THREE.UnsignedByteType;
+    this.surfaceMap.minFilter = THREE.NearestFilter;
+    this.surfaceMap.magFilter = THREE.NearestFilter;
+    this.surfaceMap.generateMipmaps = false;
+    this.surfaceMap.unpackAlignment = 1;
+    this.surfaceMap.needsUpdate = true;
+
+    // The curtain: one instance per drop, and the quad itself built in the vertex shader
+    // so a streak can lean with the wind and stay glued to the world it falls through.
+    this.rainGeometry.setAttribute(
+      "position",
+      new THREE.BufferAttribute(RAIN_QUAD_POSITIONS, 3),
+    );
+    this.rainGeometry.setAttribute("corner", new THREE.BufferAttribute(RAIN_CORNERS, 2));
+    this.rainGeometry.setAttribute("aSeed", new THREE.InstancedBufferAttribute(rainSeeds(), 2));
+    this.rainGeometry.instanceCount = RAIN_DROPS;
+    const rainMesh = new THREE.Mesh(this.rainGeometry, this.rainMaterial);
+    rainMesh.frustumCulled = false;
+    this.rainScene = new THREE.Scene();
+    this.rainScene.add(rainMesh);
+
     this.quad.setAttribute("position", new THREE.BufferAttribute(QUAD_VERTICES, 3));
     this.rayScene = createQuadScene(this.quad, this.ray);
     this.gbufScene = createQuadScene(this.quad, this.gbuf);
@@ -272,8 +365,10 @@ class VoxelRayTracer {
     this.pendingId = 0;
     (this.volume.image as { data: Uint8Array }).data = reply.volume;
     (this.distField.image as { data: Uint16Array }).data = reply.dist;
+    (this.surfaceMap.image as { data: Uint8Array }).data = reply.surface;
     this.volume.needsUpdate = true;
     this.distField.needsUpdate = true;
+    this.surfaceMap.needsUpdate = true;
     this.originX = reply.originX;
     this.originZ = reply.originZ;
     this.traceUniforms.uGridOrigin.value.copy(gridOrigin(reply.originX, reply.originZ));
@@ -330,6 +425,7 @@ class VoxelRayTracer {
     this.renderGuide(gl);
     this.renderRayFrame(gl);
     this.present(gl, camera, settings);
+    this.renderRain(gl, camera);
 
     const state = useGame.getState();
     if (state.pathTracingStatus !== "active") state.setPathTracingStatus("active");
@@ -340,10 +436,13 @@ class VoxelRayTracer {
     this.worker.terminate();
     this.volume.dispose();
     this.distField.dispose();
+    this.surfaceMap.dispose();
     this.ray.dispose();
     this.gbuf.dispose();
     this.display.dispose();
     this.post.dispose();
+    this.rainMaterial.dispose();
+    this.rainGeometry.dispose();
     this.quad.dispose();
     this.target?.dispose();
     this.target = null;
@@ -495,6 +594,32 @@ class VoxelRayTracer {
     gl.render(this.postScene, this.quadCamera);
   }
 
+  // Rain is the only pass that draws geometry instead of a fullscreen quad, so it goes on
+  // last, over the finished frame, and it is skipped entirely while the sky is dry: three
+  // thousand streaks cost nothing next to the march, but a pass is not free either.
+  private renderRain(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera) {
+    if (this.rainNow < 0.01) return;
+    // Under the surface the curtain is above the roof of the lake, not in front of the eye.
+    if (camera.position.y < this.traceUniforms.uWaterY.value) return;
+    const u = this.rainUniforms;
+    const t = this.traceUniforms;
+    u.uTime.value = t.uTime.value;
+    u.uRainFactor.value = this.rainNow;
+    u.uWindFactor.value = this.windNow;
+    u.uGridOrigin.value.copy(t.uGridOrigin.value);
+    u.uWaterCenter.value.copy(t.uWaterCenter.value);
+    u.uWaterOn.value = t.uWaterOn.value;
+    u.uWaterY.value = t.uWaterY.value;
+    u.uResolution.value.set(gl.domElement.width, gl.domElement.height);
+    u.uGBuffer.value = this.gbuffer?.texture ?? null;
+    // The post pass already filled the canvas; clearing here would erase the frame and
+    // leave the drops floating on the renderer's background colour.
+    const autoClear = gl.autoClear;
+    gl.autoClear = false;
+    gl.render(this.rainScene, camera);
+    gl.autoClear = autoClear;
+  }
+
   // Shared setup for the screen-space post pass: the sun position in screen
   // space drives god rays and the lens flare.
   private applyPostUniforms(
@@ -517,8 +642,7 @@ class VoxelRayTracer {
     pu.uResolution.value.set(cssWidth, cssHeight);
     pu.uSunScreen.value.set(this.sunWorld.x * 0.5 + 0.5, this.sunWorld.y * 0.5 + 0.5);
     // Under rain the sun is behind a sheet, so the shafts and the lens ghosts have
-    // nothing to come through. The screen-space sun position stays live because the
-    // weather state itself is what the post pass needs to slant the streaks.
+    // nothing to come through.
     const overcast = this.rainNow > 0.5;
     pu.uSunVisible.value = inFront && sunDir.y > -0.05 && !overcast ? 1 : 0;
     pu.uTime.value = performance.now() * 0.001;
@@ -526,8 +650,6 @@ class VoxelRayTracer {
     pu.uBloomIntensity.value = s.bloomIntensity;
     pu.uGodrays.value = s.godrays && !overcast ? 1 : 0;
     pu.uFlare.value = s.godrays && !overcast ? 1 : 0;
-    pu.uRainFactor.value = this.rainNow;
-    pu.uWindFactor.value = this.windNow;
   }
 }
 

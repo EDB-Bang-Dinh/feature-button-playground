@@ -57,11 +57,33 @@ export function buildVoxelWindow(originX: number, originZ: number): VoxelWindow 
   return { volume, solid, originX, originZ };
 }
 
+// One texel per x/z column of the window: the grid height of the top face of the
+// highest solid cell in it, counting leaves. Rain particles are stopped by this, so a
+// drop lands on a canopy or on the ground instead of falling through the world into a
+// cave. The value is a cell count, so it fits in a byte (the window is 32 tall) and the
+// shader turns it back into a world height with the grid origin.
+export function buildSurfaceMap(solid: Uint8Array): Uint8Array {
+  const out = new Uint8Array(GX * GZ * 4);
+  for (let gz = 0; gz < GZ; gz++) {
+    for (let gx = 0; gx < GX; gx++) {
+      let top = -1;
+      for (let gy = GY - 1; gy >= 0; gy--) {
+        if (solid[cellIndex(gx, gy, gz)]) {
+          top = gy + 1;
+          break;
+        }
+      }
+      const i = (gz * GX + gx) * 4;
+      out[i] = top < 0 ? 0 : top;
+      out[i + 3] = 255;
+    }
+  }
+  return out;
+}
+
 // Squared distance to the nearest site of the given mask, keeping the index of
 // that site so the direction to the closest surface can be recovered.
-const EMPTY_CELL = 1e6;
-
-type Sites = {
+const EMPTY_CELL = 1e6;type Sites = {
   sq: Float32Array;
   x: Int32Array;
   y: Int32Array;
