@@ -69,6 +69,60 @@ function rainSeeds(): Float32Array {
   return out;
 }
 
+// The rain curtain is decoration, so it is not allowed to be the reason a frame dies.
+// Three reports a shader rejection on the console and carries on with a broken program,
+// which means the first bad draw is also the last clean frame. Instead the two rain
+// shaders are compiled and linked here, against the same declarations three injects, and
+// the pass is switched off for the session if the driver refuses them.
+function rainShadersCompile(context: WebGL2RenderingContext): boolean {
+  // Only what three adds around a ShaderMaterial body: the version, the precisions the
+  // body leaves out, and the built-in matrices. The body declares its own attributes.
+  const prefixVertex = `#version 300 es
+precision highp float;
+precision highp int;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform vec3 cameraPosition;
+in vec3 position;
+`;
+  const prefixFragment = `#version 300 es
+precision highp float;
+`;
+  const stages: [number, string][] = [
+    [context.VERTEX_SHADER, prefixVertex + RAIN_VERTEX],
+    [context.FRAGMENT_SHADER, prefixFragment + RAIN_FRAGMENT],
+  ];
+  const program = context.createProgram();
+  if (!program) return false;
+  const owned: WebGLShader[] = [];
+  let ok = true;
+  for (const [type, source] of stages) {
+    const shader = context.createShader(type);
+    if (!shader) {
+      ok = false;
+      break;
+    }
+    owned.push(shader);
+    context.shaderSource(shader, source);
+    context.compileShader(shader);
+    if (!context.getShaderParameter(shader, context.COMPILE_STATUS)) {
+      console.warn("Rain pass rejected by the driver:", context.getShaderInfoLog(shader));
+      ok = false;
+      break;
+    }
+    context.attachShader(program, shader);
+  }
+  if (ok) {
+    context.linkProgram(program);
+    ok = context.getProgramParameter(program, context.LINK_STATUS) === true;
+    if (!ok) console.warn("Rain pass failed to link:", context.getProgramInfoLog(program));
+  }
+  for (const shader of owned) context.deleteShader(shader);
+  context.deleteProgram(program);
+  return ok;
+}
+
 function disableRayTracing() {
   const state = useGame.getState();
   state.setPathTracingStatus("error");
@@ -193,6 +247,10 @@ class VoxelRayTracer {
   // a discontinuity that the denoiser would have to smear.
   private rainNow = 0;
   private windNow = 0;
+  // Set once, the first time rain would be drawn: the driver's answer about the two rain
+  // shaders, and whether the pass has already thrown. Either one turns the curtain off.
+  private rainChecked = false;
+  private rainBroken = false;
   private lastUniformTime = 0;
 
   private readonly traceUniforms = {
@@ -598,7 +656,12 @@ class VoxelRayTracer {
   // last, over the finished frame, and it is skipped entirely while the sky is dry: three
   // thousand streaks cost nothing next to the march, but a pass is not free either.
   private renderRain(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera) {
-    if (this.rainNow < 0.01) return;
+    if (this.rainNow < 0.01 || this.rainBroken) return;
+    if (!this.rainChecked) {
+      this.rainChecked = true;
+      this.rainBroken = !rainShadersCompile(gl.getContext() as WebGL2RenderingContext);
+    }
+    if (this.rainBroken) return;
     // Under the surface the curtain is above the roof of the lake, not in front of the eye.
     if (camera.position.y < this.traceUniforms.uWaterY.value) return;
     const u = this.rainUniforms;
@@ -616,7 +679,14 @@ class VoxelRayTracer {
     // leave the drops floating on the renderer's background colour.
     const autoClear = gl.autoClear;
     gl.autoClear = false;
-    gl.render(this.rainScene, camera);
+    try {
+      gl.render(this.rainScene, camera);
+    } catch (error) {
+      // A pass that throws once will throw on every frame, and letting it would take the
+      // whole tracer down with it, so the curtain is dropped and the frame is kept.
+      console.error("Rain pass disabled after a draw failure.", error);
+      this.rainBroken = true;
+    }
     gl.autoClear = autoClear;
   }
 

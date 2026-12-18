@@ -54,7 +54,8 @@ const float HIGH_EXTINCTION = 0.022;
 const float DECK_STEPS = 14.0;
 // Coarse steps over-count the light a slab returns, so the layer is summed with the
 // exact single-scattering term and needs this much brightness back to match the look
-// the march had before (measured: mean cloud luma is identical at 1.9).
+// the march had before (measured on an offline port: 1.9 puts the mean sky luma within
+// 5% of the single layer the accepted build shipped with).
 const float CLOUD_SCATTER_GAIN = 1.9;
 // Drift is a ground speed in blocks per second, converted into the noise field's own
 // units by each layer's spatial scale. The 0.35 is what keeps a cumulus crossing the
@@ -424,19 +425,21 @@ Hit intersectScene(vec3 ro, vec3 rd) {
 // billows, because the two are shaped differently: the floor term switches the cloud on
 // over the lowest sixth of the layer, the top term fades it out again at a height that
 // follows the same noise that made the blob, so a dense column towers and a thin one
-// stays low. A third, much finer octave is weighted by that same height, so only the crown
-// gets lumpy -- a cumulus has a rough top and a flat foot, and a slab of noise has
-// neither. Rain drops the coverage threshold under the noise floor, which is what turns
-// scattered pads into one continuous sheet.
+// stays low. The crown relief rides on that same field rather than on a third octave:
+// a bounce ray samples this function six times over, and a 15% modulation is far too
+// small a feature to pay for a whole extra noise lookup on every one of them. Rain drops
+// the coverage threshold under the noise floor, which is what turns scattered pads into
+// one continuous sheet.
 float lowCloudDensity(vec3 p) {
   float h = (p.y - LOW_BOTTOM) / (LOW_TOP - LOW_BOTTOM);
   if (h < 0.0 || h > 1.0) return 0.0;
   float drift = uTime * mix(2.8, 7.5, uWindFactor) * LOW_DRIFT;
   vec2 uv = p.xz * 0.0075 + vec2(drift, drift * 0.42);
-  float shape = noise2(uv) * 0.62 + noise2(uv * 2.6 + vec2(4.7, 1.3)) * 0.38;
+  float fine = noise2(uv * 2.6 + vec2(4.7, 1.3));
+  float shape = noise2(uv) * 0.62 + fine * 0.38;
   float coverage = mix(0.5, 0.18, uRainFactor);
   float body = smoothstep(coverage, coverage + 0.26, shape);
-  float detail = smoothstep(0.55, 0.95, noise2(uv * 5.3 + vec2(2.7, 8.1) + drift));
+  float detail = smoothstep(0.62, 0.98, fine);
   float floorCut = smoothstep(0.0, 0.16, h);
   float topCut = 1.0 - smoothstep(0.34 + 0.46 * shape, 1.0, h);
   return body * floorCut * topCut * mix(1.0, 0.85 + 0.15 * detail, h);
@@ -479,9 +482,13 @@ float cloudDensityAt(vec3 p, int layer) {
 // leaves the frame-to-frame change of a sky pixel at 0.008 luma, a clocked one at 1.77.
 // The other fix is the accumulation itself: the exact single-scattering term, so the sum
 // stops caring how the path was divided.
+//
+// selfShadow switches that second sample off. The cirrus veil and every bounce ray march
+// without it: a veil is thin enough that its own shade is invisible, a bounce is already
+// smeared by the surface it lands on, and one pixel traces up to six of those.
 vec3 marchDeck(
   vec3 d, int layer, float extinction, vec3 tint, float reach, float belly, float forward,
-  out float coverage
+  bool selfShadow, out float coverage
 ) {
   float bottom = layer == 0 ? LOW_BOTTOM : HIGH_BOTTOM;
   float thickness = (layer == 0 ? LOW_TOP : HIGH_TOP) - bottom;
@@ -500,8 +507,11 @@ vec3 marchDeck(
     vec3 p = uCamPos + d * (tEnter + stepLen * (jitter + float(i)));
     float dens = cloudDensityAt(p, layer);
     if (!(dens > 0.002)) continue;
-    float ahead = cloudDensityAt(p + sunDir * stepLen * 2.5, layer);
-    float lit = mix(0.3, 1.0, 1.0 - clamp(ahead * 1.8, 0.0, 1.0));
+    float lit = 1.0;
+    if (selfShadow) {
+      float ahead = cloudDensityAt(p + sunDir * stepLen * 2.5, layer);
+      lit = mix(0.3, 1.0, 1.0 - clamp(ahead * 1.8, 0.0, 1.0));
+    }
     // The foot of a cumulus sits in its own shade. The ramp finishes inside the bottom
     // third of the deck, so the base darkens without dragging the whole mass down with it.
     lit *= mix(belly, 1.0, clamp((p.y - bottom) / thickness * 3.3, 0.0, 1.0));
@@ -517,7 +527,7 @@ vec3 marchDeck(
   return scatter;
 }
 
-vec3 marchClouds(vec3 d, out float cloudMask) {
+vec3 marchClouds(vec3 d, out float cloudMask, bool cheap) {
   cloudMask = 0.0;
   if (d.y <= 0.0) return vec3(0.0);
   vec3 sunDir = normalize(uLightDir);
@@ -539,10 +549,16 @@ vec3 marchClouds(vec3 d, out float cloudMask) {
 
   float lowCover = 0.0;
   float highCover = 0.0;
-  vec3 scatter = marchDeck(d, 0, LOW_EXTINCTION, lowTint, 1400.0, 0.4, forward, lowCover) * horizon;
+  // A bounce ray gets the cumulus deck only, and without its self-shadow: the shape of a
+  // cloud is carried by the primary sky, and six indirect samples per pixel at the full
+  // cost was what took the frame rate down with it.
+  vec3 scatter = marchDeck(
+    d, 0, LOW_EXTINCTION, lowTint, 1400.0, 0.4, forward, !cheap, lowCover
+  ) * horizon;
   float transmittance = 1.0 - lowCover * horizon;
-  if (transmittance > 0.02) {
-    vec3 veil = marchDeck(d, 1, HIGH_EXTINCTION, highTint, 2600.0, 1.0, forward, highCover);
+  if (!cheap && transmittance > 0.02) {
+    vec3 veil =
+      marchDeck(d, 1, HIGH_EXTINCTION, highTint, 2600.0, 1.0, forward, false, highCover);
     scatter += veil * transmittance * horizon;
     transmittance *= 1.0 - highCover * horizon;
   }
@@ -601,7 +617,7 @@ vec3 applyAtmosphericFog(vec3 color, float dist, vec3 viewDir) {
   return mix(color, haze, f);
 }
 
-vec3 skyRadiance(vec3 d, bool withDisk) {
+vec3 skyRadiance(vec3 d, bool withDisk, bool cheapClouds) {
   if (d.y < 0.0) return uGroundColor;
   float up = clamp(d.y, 0.0, 1.0);
   vec3 c = mix(uSkyHorizon, uSkyZenith, pow(up, 0.5));
@@ -618,7 +634,7 @@ vec3 skyRadiance(vec3 d, bool withDisk) {
   }
   // Clouds first, so the disc can be drawn over them and stay readable.
   float cloudMask = 0.0;
-  vec3 cloudCol = marchClouds(d, cloudMask);
+  vec3 cloudCol = marchClouds(d, cloudMask, cheapClouds);
   c = c * (1.0 - cloudMask) + cloudCol;
   // The disc is drawn after the cloud layer and only partly dimmed by it, so a
   // band passing in front softens the sun instead of erasing it.
@@ -759,7 +775,7 @@ vec3 rayIndirect(vec3 p, vec3 n, vec3 albedo, float sunVis) {
 
 vec3 secondaryRadiance(vec3 ro, vec3 rd, bool withSunDisk) {
   Hit hit = intersectScene(ro, rd);
-  if (hit.kind == 0) return skyRadiance(rd, withSunDisk);
+  if (hit.kind == 0) return skyRadiance(rd, withSunDisk, true);
   if (hit.kind == 3) return hit.emission;
   if (hit.kind == 2) return uWaterAmbient;
   vec3 p = ro + rd * hit.t;
@@ -848,7 +864,7 @@ void main() {
 
   vec3 radiance;
   if (hit.kind == 0) {
-    radiance = submerged ? uWaterAmbient : skyRadiance(dir, true);
+    radiance = submerged ? uWaterAmbient : skyRadiance(dir, true, false);
   } else if (hit.kind == 3) {
     radiance = hit.emission;
   } else if (hit.kind == 2) {
@@ -866,7 +882,7 @@ void main() {
       vec3 reflDir = reflect(dir, hit.normal);
       float cosI = max(reflDir.y, 1e-4);
       float wet = clamp(fresnelDielectric(cosI, 1.33) * uRainFactor * 1.6, 0.0, 0.55);
-      radiance = mix(radiance, skyRadiance(reflDir, false), wet);
+      radiance = mix(radiance, skyRadiance(reflDir, false, true), wet);
     }
   }
 
@@ -1251,7 +1267,10 @@ void main() {
   // attachment, so there is no depth buffer to test against. The guide buffer stores the
   // surface distance of the pixel the ray pass hit, in the same linear units, and a drop
   // farther away than that is behind geometry.
-  float guide = texture(uGBuffer, screen).z;
+  // textureLod rather than texture(): an implicit level needs screen-space derivatives,
+  // which a vertex shader does not have, and the guide buffer is a nearest-sampled byte
+  // target whose only correct level is 0.
+  float guide = textureLod(uGBuffer, screen, 0.0).z;
   if (guide < 0.999 && -viewPos.z > guide * GUIDE_DEPTH) alpha = 0.0;
 
   alpha *= 1.0 - smoothstep(uRainRadius * 0.55, uRainRadius, length(world.xz - cameraPosition.xz));

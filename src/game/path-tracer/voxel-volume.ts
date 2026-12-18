@@ -83,7 +83,8 @@ export function buildSurfaceMap(solid: Uint8Array): Uint8Array {
 
 // Squared distance to the nearest site of the given mask, keeping the index of
 // that site so the direction to the closest surface can be recovered.
-const EMPTY_CELL = 1e6;type Sites = {
+const EMPTY_CELL = 1e6;
+type Sites = {
   sq: Float32Array;
   x: Int32Array;
   y: Int32Array;
