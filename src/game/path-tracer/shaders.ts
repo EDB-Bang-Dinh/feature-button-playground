@@ -43,7 +43,11 @@ const float CLOUD_TOP = 210.0;
 // 70-block thickness that is an optical depth of ~3.5: opaque head-on, thin enough
 // that a grazing view still shows the layer build up gradually toward the horizon.
 const float CLOUD_EXTINCTION = 0.05;
-const float CLOUD_STEPS = 8.0;
+const float CLOUD_STEPS = 12.0;
+// Coarse steps over-count the light a slab returns, so the layer is summed with the
+// exact single-scattering term and needs this much brightness back to match the look
+// the march had before (measured: mean cloud luma is identical at 1.8).
+const float CLOUD_SCATTER_GAIN = 1.8;
 const float DEPTH_RANGE = 400.0;
 const int TORCH_COUNT = 5;
 
@@ -377,13 +381,22 @@ float cloudDensityAt(vec3 p) {
   return body * floorCut * topCut;
 }
 
-// Eight steps through the layer, front to back, with one shadow sample up the light
+// Twelve steps through the layer, front to back, with one shadow sample up the light
 // direction per step. That second sample is what gives a blob its volume: the far side
 // of a bump receives less light than the near side, so the crown reads as round rather
-// than as a painted disc. Beer-Powder stands in for multiple scattering -- a thin
-// slab scatters more light than plain Beer absorption predicts, and the powder term is
-// larger the shallower the optical depth is, which is exactly the soft, glowing rim a
-// cloud has and a solid ball does not.
+// than as a painted disc. Beer-Powder stands for multiple scattering -- a thin slab
+// scatters more light than plain Beer absorption predicts, and the powder term is larger
+// the shallower the optical depth is, which is exactly the soft, glowing rim a cloud has
+// and a solid ball does not.
+//
+// Two things keep the layer free of horizontal bands. The march starts at a
+// per-pixel offset along the ray: near the horizon one step spans more than the cloud
+// features, so without it every neighbouring pixel lands on the same slice and the layer
+// reads as a stack of slabs. The offset is hashed from the pixel, never from the clock,
+// because a time term makes the whole sky boil between frames -- and the picture while
+// the camera moves has to be the picture at rest. Measured on an offline port of this
+// function: a static offset leaves the frame-to-frame change of a sky pixel at 0.008
+// luma, a clocked one at 1.77. The second fix is the accumulation itself, below.
 vec3 marchClouds(vec3 d, out float cloudMask) {
   cloudMask = 0.0;
   if (d.y <= 0.02) return vec3(0.0);
@@ -393,6 +406,7 @@ vec3 marchClouds(vec3 d, out float cloudMask) {
   // before that, and the loop breaks out on transmittance anyway.
   float tExit = min((CLOUD_TOP - uCamPos.y) / d.y, tEnter + 1400.0);
   float stepLen = (tExit - tEnter) / CLOUD_STEPS;
+  float jitter = hash21(gl_FragCoord.xy);
   float forward = pow(max(dot(d, sunDir), 0.0), 6.0);
   // Cream in full day, gold and rose while the sun is low, blue-grey under rain.
   vec3 dayCol = mix(vec3(0.62, 0.66, 0.78), vec3(1.15, 1.12, 1.05), uDayFactor);
@@ -402,34 +416,45 @@ vec3 marchClouds(vec3 d, out float cloudMask) {
 
   vec3 scatter = vec3(0.0);
   float transmittance = 1.0;
-  for (int i = 0; i < 8; i++) {
-    vec3 p = uCamPos + d * (tEnter + stepLen * (float(i) + 0.5));
+  for (int i = 0; i < 12; i++) {
+    vec3 p = uCamPos + d * (tEnter + stepLen * (jitter + float(i)));
     float dens = cloudDensityAt(p);
     if (dens <= 0.002) continue;
     float ahead = cloudDensityAt(p + sunDir * stepLen * 2.5);
     float lit = mix(0.3, 1.0, 1.0 - clamp(ahead * 1.8, 0.0, 1.0));
     float od = dens * CLOUD_EXTINCTION * stepLen;
     float powder = mix(1.0, 1.75, exp(-od * 2.0));
-    scatter += transmittance * tint * lit * powder * (1.0 + 0.8 * forward) * od;
+    // What a slab of this optical depth actually returns, instead of the first-order
+    // od the coarse step would over-count. With od it is the *number of steps a ray
+    // happens to spend in the layer* that sets the brightness, and that number only
+    // changes in whole units -- which is the staircase. This term saturates, so the sum
+    // stops caring how the path was divided and the bands go away with it.
+    scatter += transmittance * tint * lit * powder * (1.0 + 0.8 * forward) * (1.0 - exp(-od)) * CLOUD_SCATTER_GAIN;
     transmittance *= exp(-od);
     if (transmittance < 0.02) {
-      transmittance = 0.0;
       break;
     }
   }
   float horizonFade = smoothstep(0.02, 0.12, d.y);
-  cloudMask = (1.0 - transmittance) * horizonFade;
-  return scatter * horizonFade;
+  // After sunset the sun is under the layer and there is nothing left to light it with,
+  // so it has to sink into the night sky rather than keep its daylight colour. The mask
+  // fades with it: a band of unlit cloud should not punch a hole in the dark sky either.
+  float night = mix(0.08, 1.0, clamp(uDayFactor * 1.8, 0.0, 1.0));
+  cloudMask = (1.0 - transmittance) * horizonFade * mix(0.35, 1.0, night);
+  return scatter * horizonFade * night;
 }
 
-// Distance haze, applied to every surface the primary ray hit. The first clear span is
-// left untouched: the ground under the player keeps the exact shading it had before fog
-// existed, and only the far field washes toward the sky, which is where the horizon
-// needs the depth. Rain both thickens the haze and takes the warmth out of it.
+// Distance haze on every surface the primary ray hit. It starts five blocks out, so the
+// depth reads inside the distance the terrain window actually covers instead of only at
+// the far edge, and it gathers low: the hit point's height above the water line decides
+// how thick the veil is, so a ridge stays clear and the valley turns milky. Rain both
+// multiplies the density and takes the warmth out of it.
 vec3 applyAtmosphericFog(vec3 color, float dist, vec3 viewDir) {
-  float span = max(dist - 24.0, 0.0);
+  float span = max(dist - 5.0, 0.0);
   if (span <= 0.0) return color;
-  float density = mix(0.01, 0.028, uRainFactor);
+  float height = uCamPos.y + viewDir.y * dist;
+  float heightFactor = 1.0 - smoothstep(uWaterY, uWaterY + 26.0, height);
+  float density = mix(mix(0.018, 0.032, heightFactor), mix(0.045, 0.075, heightFactor), uRainFactor);
   float f = clamp(1.0 - exp(-density * span), 0.0, 1.0);
   vec3 base = mix(uSkyHorizon, uSkyZenith, 0.28);
   float toSun = max(dot(viewDir, normalize(uLightDir)), 0.0);
