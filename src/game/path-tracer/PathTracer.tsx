@@ -766,8 +766,13 @@ rt(...) is the traced radiance before tonemapping; row(a-b) is the canvas range 
     pu.uTime.value = performance.now() * 0.001;
     pu.uBloom.value = s.bloom ? 1 : 0;
     pu.uBloomIntensity.value = s.bloomIntensity;
-    pu.uGodrays.value = s.godrays && !overcast ? 1 : 0;
-    pu.uFlare.value = s.godrays && !overcast ? 1 : 0;
+    // POST draws straight to the canvas, so the resolution ramp does not shrink it: its god-ray
+    // march is a hundred texture fetches per display pixel, which on a weak GPU is a heavier
+    // submission than the ray pass at a quarter of the pixels. It waits for the ramp to finish —
+    // the panel control is untouched, only the first second of the session is.
+    const warm = this.warmScaleValue < 1;
+    pu.uGodrays.value = s.godrays && !overcast && !warm ? 1 : 0;
+    pu.uFlare.value = s.godrays && !overcast && !warm ? 1 : 0;
   }
 }
 
