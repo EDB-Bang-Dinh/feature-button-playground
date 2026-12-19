@@ -30,6 +30,9 @@ import {
 } from "./shaders";
 
 const SAMPLE_CLAMP = 1.5;
+// Three resets is enough to know the driver will not carry this frame set; the fourth gives up
+// on the tracer instead of rebuilding into another reset forever.
+const MAX_CONTEXT_LOSSES = 3;
 const MAX_PIXELS = 1920 * 1080;
 const WATER_SURFACE_Y = WATER + 0.08;
 const TORCH_FLAME_LIFT = 0.6;
@@ -205,6 +208,38 @@ class VoxelRayTracer {
   private probeFrames = 0;
   private probeDone = false;
   private lastUniformTime = 0;
+  // Windows resets a context whose GPU submission crosses the TDR watchdog (~2 s), and the frame
+  // most likely to cross it is an early one: the driver links every program on first use, and the
+  // first frames are also the ones nobody has measured yet. So the internal buffer starts small.
+  // A restored context rebuilds the tracer, which restarts the ramp for the new driver.
+  private warmFrames = 0;
+  private warmScaleValue = 0.5;
+  private lastFrameStart = 0;
+  private static readonly WARM_FRAMES = 24;
+
+  // The gap between submissions is the only signal about how long the GPU spent that does not
+  // itself block on the driver, which is the thing being avoided. Over ~120 ms per frame is the
+  // profile of a machine about to lose the context, so it goes back to the cheap size instead of
+  // climbing into the watchdog; otherwise the scale grows by 0.15 every six frames and reaches
+  // full size within WARM_FRAMES measured frames, so the ramp cannot park the resolution control
+  // permanently below what the panel asks for.
+  private warmScale(): number {
+    const now = performance.now();
+    const interval = this.lastFrameStart ? now - this.lastFrameStart : 0;
+    this.lastFrameStart = now;
+    if (interval > 120) {
+      this.warmScaleValue = 0.5;
+      this.warmFrames = 0;
+      return this.warmScaleValue;
+    }
+    this.warmFrames++;
+    if (this.warmFrames >= VoxelRayTracer.WARM_FRAMES) {
+      this.warmScaleValue = 1;
+    } else if (this.warmFrames % 6 === 0) {
+      this.warmScaleValue = Math.min(1, this.warmScaleValue + 0.15);
+    }
+    return this.warmScaleValue;
+  }
 
   private readonly traceUniforms = {
     uVolume: { value: this.volume },
@@ -428,7 +463,7 @@ class VoxelRayTracer {
     const { width, height: depth } = computeRenderSize(
       cssWidth,
       cssHeight,
-      settings.ptResolutionScale,
+      settings.ptResolutionScale * this.warmScale(),
     );
     this.ensureTargets(width, depth);
 
@@ -740,6 +775,8 @@ export function PathTracer() {
   const { gl, scene, camera } = useThree();
   const tracerRef = useRef<VoxelRayTracer | null>(null);
   const contextLostRef = useRef(false);
+  const lossCountRef = useRef(0);
+  const badgeRef = useRef<HTMLDivElement | null>(null);
   // Bumped when the browser hands a new context back, which rebuilds the tracer from scratch:
   // the render targets and the uploaded volume belong to the dead one and cannot be reused.
   const [contextRevision, setContextRevision] = useState(0);
@@ -766,30 +803,43 @@ export function PathTracer() {
       return;
     }
     // Only ever added, and only when something is already broken: a canvas that paints nothing
-    // leaves the page background showing, so the reason has to be readable without devtools.
-    let badge: HTMLDivElement | null = null;
+    // leaves the page background showing, so the reason has to be readable without devtools. It
+    // outlives the effect on purpose — a context loss rebuilds the tracer, and the line that
+    // explains why must not be swept away by the rebuild.
     const report = (line: string) => {
-      if (!badge) {
-        badge = document.createElement("div");
-        badge.style.cssText =
+      if (!badgeRef.current) {
+        const el = document.createElement("div");
+        el.style.cssText =
           "position:fixed;top:8px;left:8px;z-index:9999;max-width:60vw;padding:6px 8px;" +
           "background:rgba(120,20,20,.92);color:#fff;font:12px/1.4 monospace;white-space:pre-wrap;";
-        (gl.domElement.parentElement ?? document.body).appendChild(badge);
+        (gl.domElement.parentElement ?? document.body).appendChild(el);
+        badgeRef.current = el;
       }
-      badge.textContent = badge.textContent ? `${badge.textContent}\n${line}` : line;
+      const el = badgeRef.current;
+      el.textContent = el.textContent ? `${el.textContent}\n${line}` : line;
     };
     tracer.onDiagnostic = report;
     // A lost context is the one failure that produces no shader log at all: getShaderInfoLog
     // returns empty because the object it would read is already gone, and every program looks
-    // "rejected". preventDefault keeps the browser from restoring into half-dead tracer
-    // resources; the loop itself is stopped in useFrame.
+    // "rejected". preventDefault is what *permits* the browser to hand one back; the loop is
+    // stopped in useFrame so nothing is submitted to the dead one.
     const lose = (event: Event) => {
       event.preventDefault();
       if (contextLostRef.current) return;
       contextLostRef.current = true;
       tracer.contextLost = true;
-      console.error("WebGL context lost; ray tracing paused.");
-      report("WebGL context lost — render loop paused so the tab stays responsive.");
+      lossCountRef.current++;
+      console.error(`WebGL context lost (${lossCountRef.current}); ray tracing paused.`);
+      report(
+        `WebGL context lost #${lossCountRef.current} — render loop paused, ` +
+          (lossCountRef.current >= MAX_CONTEXT_LOSSES
+            ? "too many resets, switching to raster."
+            : "waiting for the GPU to come back."),
+      );
+      // A driver that resets repeatedly is not going to be fixed by retrying: each rebuild
+      // re-links every program and risks the next reset, so after a few the tracer steps aside
+      // and the raster path keeps the app usable.
+      if (lossCountRef.current >= MAX_CONTEXT_LOSSES) disableRayTracing();
     };
     contextLostRef.current = false;
     tracerRef.current = tracer;
@@ -801,11 +851,20 @@ export function PathTracer() {
       gl.domElement.removeEventListener("webglcontextlost", lose);
       gl.domElement.removeEventListener("webglcontextrestored", regain);
       tracer.onDiagnostic = null;
-      badge?.remove();
       tracerRef.current = null;
       tracer.dispose();
     };
   }, [gl, camera, contextRevision]);
+
+  // The badge is the only report a hung-tab user can hand back, so it leaves with the component,
+  // not with each context.
+  useEffect(
+    () => () => {
+      badgeRef.current?.remove();
+      badgeRef.current = null;
+    },
+    [],
+  );
 
   useFrame(() => {
     const context = gl.getContext();
