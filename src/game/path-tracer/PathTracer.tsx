@@ -69,80 +69,6 @@ function rainSeeds(): Float32Array {
   return out;
 }
 
-// The driver's own answer about one program. Returns null when it compiles and links, and
-// the info log when it does not. Only the built-ins three injects are added: every body
-// declares its own uniforms and its own precision, so anything more turns the probe into a
-// shader of its own that fails on `redefinition` and blames the pass for it.
-function programError(
-  context: WebGL2RenderingContext,
-  vertex: string,
-  fragment: string,
-): string | null {
-  const shared =
-    "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n";
-  const builtIn = [
-    "uniform mat4 modelViewMatrix;",
-    "uniform mat4 projectionMatrix;",
-    "uniform mat4 viewMatrix;",
-    "uniform vec3 cameraPosition;",
-    "in vec3 position;",
-  ].join("\n");
-  const stages: [number, string][] = [
-    [context.VERTEX_SHADER, `#version 300 es\n${shared}${builtIn}\n${vertex}`],
-    [context.FRAGMENT_SHADER, `#version 300 es\n${shared}${fragment}`],
-  ];
-  const program = context.createProgram();
-  if (!program) return "no program object";
-  const owned: WebGLShader[] = [];
-  let message: string | null = null;
-  for (const [type, source] of stages) {
-    const shader = context.createShader(type);
-    if (!shader) {
-      message = "no shader object";
-      break;
-    }
-    owned.push(shader);
-    context.shaderSource(shader, source);
-    context.compileShader(shader);
-    if (!context.getShaderParameter(shader, context.COMPILE_STATUS)) {
-      message = context.getShaderInfoLog(shader) || "shader rejected with no info log";
-      break;
-    }
-    context.attachShader(program, shader);
-  }
-  if (!message) {
-    context.linkProgram(program);
-    if (context.getProgramParameter(program, context.LINK_STATUS) !== true) {
-      message = context.getProgramInfoLog(program) || "program failed to link";
-    }
-  }
-  for (const shader of owned) context.deleteShader(shader);
-  context.deleteProgram(program);
-  return message;
-}
-
-const TRACER_PROGRAMS: [string, string, string][] = [
-  ["ray", FULLSCREEN_VERTEX, RAY_FRAGMENT],
-  ["gbuffer", FULLSCREEN_VERTEX, GBUF_FRAGMENT],
-  ["display", FULLSCREEN_VERTEX, DISPLAY_FRAGMENT],
-  ["post", FULLSCREEN_VERTEX, POST_FRAGMENT],
-  ["rain", RAIN_VERTEX, RAIN_FRAGMENT],
-];
-
-// Three logs a rejected shader and carries on with a broken program, so the first bad draw
-// is also the last clean frame and the canvas is left showing the page background. Compiling
-// every pass up front turns that into a named error instead of a white screen.
-function verifyTracerShaders(context: WebGL2RenderingContext): Map<string, string> {
-  const failures = new Map<string, string>();
-  for (const [name, vertex, fragment] of TRACER_PROGRAMS) {
-    const message = programError(context, vertex, fragment);
-    if (!message) continue;
-    console.error(`Ray tracer pass "${name}" rejected by the driver:\n${message}`);
-    failures.set(name, message.split("\n").find((line) => line.includes("ERROR")) ?? message);
-  }
-  return failures;
-}
-
 function disableRayTracing() {
   const state = useGame.getState();
   state.setPathTracingStatus("error");
@@ -267,10 +193,13 @@ class VoxelRayTracer {
   // a discontinuity that the denoiser would have to smear.
   private rainNow = 0;
   private windNow = 0;
-  // Rain is decoration, so a pass the driver rejected or that threw once is dropped for the
-  // session instead of being allowed to take the traced frame down with it. The driver check
-  // happens with the other passes at startup, which sets this before the first frame.
+  // Rain is decoration, so a pass that threw once is dropped for the session instead of being
+  // allowed to take the traced frame down with it.
   rainBroken = false;
+  // Set by the component when the browser reports the context gone. Every gl call on a lost
+  // context is a silent no-op, so continuing to march is pure overhead and what makes the tab
+  // look hung; the render loop stops issuing work instead.
+  contextLost = false;
   // Lets the frame probe below push a line into the startup badge; set by the component.
   onDiagnostic: ((line: string) => void) | null = null;
   private probeFrames = 0;
@@ -810,6 +739,7 @@ rt(...) is the traced radiance before tonemapping; row(a-b) is the canvas range 
 export function PathTracer() {
   const { gl, scene, camera } = useThree();
   const tracerRef = useRef<VoxelRayTracer | null>(null);
+  const contextLostRef = useRef(false);
 
   useEffect(() => {
     const context = gl.getContext();
@@ -832,10 +762,8 @@ export function PathTracer() {
       disableRayTracing();
       return;
     }
-    const failures = verifyTracerShaders(context);
-    if (failures.has("rain")) tracer.rainBroken = true;
-    // Only ever added, and only when something is already broken: a rejected pass leaves the
-    // canvas painting nothing, so the reason has to be readable without opening devtools.
+    // Only ever added, and only when something is already broken: a canvas that paints nothing
+    // leaves the page background showing, so the reason has to be readable without devtools.
     let badge: HTMLDivElement | null = null;
     const report = (line: string) => {
       if (!badge) {
@@ -847,11 +775,25 @@ export function PathTracer() {
       }
       badge.textContent = badge.textContent ? `${badge.textContent}\n${line}` : line;
     };
-    for (const [name, message] of failures) report(`${name}: ${message}`);
     tracer.onDiagnostic = report;
+    // A lost context is the one failure that produces no shader log at all: getShaderInfoLog
+    // returns empty because the object it would read is already gone, and every program looks
+    // "rejected". preventDefault keeps the browser from restoring into half-dead tracer
+    // resources; the loop itself is stopped in useFrame.
+    const lose = (event: Event) => {
+      event.preventDefault();
+      if (contextLostRef.current) return;
+      contextLostRef.current = true;
+      tracer.contextLost = true;
+      console.error("WebGL context lost; ray tracing paused.");
+      report("WebGL context lost — render loop paused so the tab stays responsive.");
+    };
+    contextLostRef.current = false;
     tracerRef.current = tracer;
+    gl.domElement.addEventListener("webglcontextlost", lose);
     useGame.getState().setPathTracingStatus("active");
     return () => {
+      gl.domElement.removeEventListener("webglcontextlost", lose);
       tracer.onDiagnostic = null;
       badge?.remove();
       tracerRef.current = null;
@@ -860,6 +802,14 @@ export function PathTracer() {
   }, [gl, camera]);
 
   useFrame(() => {
+    const context = gl.getContext();
+    if (contextLostRef.current || context.isContextLost()) {
+      contextLostRef.current = true;
+      if (tracerRef.current) tracerRef.current.contextLost = true;
+      // gl.render would be equally dead here, so the frame is left alone rather than
+      // re-issued as raster work that cannot reach the canvas either.
+      return;
+    }
     const tracer = tracerRef.current;
     if (!tracer) {
       gl.render(scene, camera);
