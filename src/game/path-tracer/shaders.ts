@@ -250,16 +250,23 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
   if (cell.x >= 0 && cell.y >= 0 && cell.z >= 0 && cell.x < GRID.x && cell.y < GRID.y && cell.z < GRID.z) {
     vec4 first = texelFetch(uVolume, cell, 0);
     if (first.a > 0.5) {
-      hitT = tEnter;
-      if (isLeafCell(first.a)) {
-        float boxT; vec3 boxN;
-        if (!leafCellHit(origin, rd, cell, hitT, hitNormal, boxT, boxN)) return false;
+      if (!isLeafCell(first.a)) {
+        hitT = tEnter;
+        hitCell = cell;
+        hitAlbedo = first.rgb;
+        return true;
+      }
+      float boxT; vec3 boxN;
+      if (leafCellHit(origin, rd, cell, tEnter, hitNormal, boxT, boxN)) {
         hitT = boxT;
         hitNormal = boxN;
+        hitCell = cell;
+        hitAlbedo = first.rgb;
+        return true;
       }
-      hitCell = cell;
-      hitAlbedo = first.rgb;
-      return true;
+      // The block swayed out of the way, so for this pixel the cell holds nothing: the
+      // walk has to carry on into the next cell. Ending the ray here instead would turn
+      // every leaf the wind moves into a hole that shows sky through the ground behind it.
     }
   }
 
@@ -284,14 +291,14 @@ bool dda(vec3 origin, vec3 direction, float maxT, out float hitT, out ivec3 hitC
     if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= GRID.x || cell.y >= GRID.y || cell.z >= GRID.z) return false;
     vec4 v = texelFetch(uVolume, cell, 0);
     if (v.a > 0.5) {
-      hitCell = cell;
-      hitAlbedo = v.rgb;
       if (isLeafCell(v.a)) {
         float boxT; vec3 boxN;
-        if (!leafCellHit(origin, rd, cell, hitT, hitNormal, boxT, boxN)) return false;
+        if (!leafCellHit(origin, rd, cell, hitT, hitNormal, boxT, boxN)) continue;
         hitT = boxT;
         hitNormal = boxN;
       }
+      hitCell = cell;
+      hitAlbedo = v.rgb;
       return true;
     }
   }
@@ -527,6 +534,37 @@ vec3 marchDeck(
   return scatter;
 }
 
+// Three taps spread across a deck, summed with the same running transmittance the
+// fourteen-step march carries. A bounce ray and a reflection of the sky only need to know
+// how much of it is sheeted over, not the shape of the sheet, and a second copy of the march
+// inside the recursive bounce put another inlined loop into the call graph the driver has to
+// flatten. The taps have to stay thin: the product of the powder term and (1 - exp(-od)) is
+// not scale invariant, so one fat slab of the same optical depth reads far brighter than the
+// march it replaces (measured: +76% at the zenith against 3% at the horizon).
+vec3 deckSample(vec3 d, int layer, vec3 tint, float forward, float belly, out float coverage) {
+  float extinction = layer == 0 ? LOW_EXTINCTION : HIGH_EXTINCTION;
+  float bottom = layer == 0 ? LOW_BOTTOM : HIGH_BOTTOM;
+  float thickness = (layer == 0 ? LOW_TOP : HIGH_TOP) - bottom;
+  coverage = 0.0;
+  if (d.y <= 0.0) return vec3(0.0);
+  float tEnter = max((bottom - uCamPos.y) / d.y, 0.0);
+  float tExit = min((bottom + thickness - uCamPos.y) / d.y, tEnter + 2600.0);
+  if (tExit <= tEnter) return vec3(0.0);
+  float stepLen = (tExit - tEnter) / 3.0;
+  vec3 scatter = vec3(0.0);
+  float transmittance = 1.0;
+  for (int i = 0; i < 3; i++) {
+    vec3 p = uCamPos + d * (tEnter + stepLen * (float(i) + 0.5));
+    float od = cloudDensityAt(p, layer) * extinction * stepLen;
+    float lit = mix(belly, 1.0, clamp((p.y - bottom) / thickness * 3.3, 0.0, 1.0));
+    scatter += tint * transmittance * lit * mix(1.0, 1.75, exp(-od * 2.0)) *
+      (1.0 + 0.8 * forward) * (1.0 - exp(-od)) * CLOUD_SCATTER_GAIN;
+    transmittance *= exp(-od);
+  }
+  coverage = 1.0 - transmittance;
+  return scatter;
+}
+
 vec3 marchClouds(vec3 d, out float cloudMask, bool cheap) {
   cloudMask = 0.0;
   if (d.y <= 0.0) return vec3(0.0);
@@ -549,16 +587,14 @@ vec3 marchClouds(vec3 d, out float cloudMask, bool cheap) {
 
   float lowCover = 0.0;
   float highCover = 0.0;
-  // A bounce ray gets the cumulus deck only, and without its self-shadow: the shape of a
-  // cloud is carried by the primary sky, and six indirect samples per pixel at the full
-  // cost was what took the frame rate down with it.
-  vec3 scatter = marchDeck(
-    d, 0, LOW_EXTINCTION, lowTint, 1400.0, 0.4, forward, !cheap, lowCover
-  ) * horizon;
+  vec3 scatter = (cheap
+    ? deckSample(d, 0, lowTint, forward, 0.4, lowCover)
+    : marchDeck(d, 0, LOW_EXTINCTION, lowTint, 1400.0, 0.4, forward, true, lowCover)) * horizon;
   float transmittance = 1.0 - lowCover * horizon;
-  if (!cheap && transmittance > 0.02) {
-    vec3 veil =
-      marchDeck(d, 1, HIGH_EXTINCTION, highTint, 2600.0, 1.0, forward, false, highCover);
+  if (transmittance > 0.02) {
+    vec3 veil = cheap
+      ? deckSample(d, 1, highTint, forward, 1.0, highCover)
+      : marchDeck(d, 1, HIGH_EXTINCTION, highTint, 2600.0, 1.0, forward, false, highCover);
     scatter += veil * transmittance * horizon;
     transmittance *= 1.0 - highCover * horizon;
   }
@@ -1148,6 +1184,10 @@ void main() {
   col += flare * uFlare;
 
   col = col / (1.0 + max(vec3(0.0), col - 0.95) * 0.5);
+  // ANGLE has no isfinite, and one bad pixel of the tonemapped frame would otherwise spread
+  // through the flare sum and leave the canvas showing the page background instead.
+  if (col.x != col.x || col.y != col.y || col.z != col.z ||
+      !(abs(col.x) < 1e6) || !(abs(col.y) < 1e6) || !(abs(col.z) < 1e6)) col = vec3(0.0);
   col = clamp(col, vec3(0.0), vec3(1.0));
   fragColor = vec4(col, 1.0);
 }

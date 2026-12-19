@@ -69,58 +69,96 @@ function rainSeeds(): Float32Array {
   return out;
 }
 
-// The rain curtain is decoration, so it is not allowed to be the reason a frame dies.
-// Three reports a shader rejection on the console and carries on with a broken program,
-// which means the first bad draw is also the last clean frame. Instead the two rain
-// shaders are compiled and linked here, against the same declarations three injects, and
-// the pass is switched off for the session if the driver refuses them.
-function rainShadersCompile(context: WebGL2RenderingContext): boolean {
-  // Only what three adds around a ShaderMaterial body: the version, the precisions the
-  // body leaves out, and the built-in matrices. The body declares its own attributes.
-  const prefixVertex = `#version 300 es
-precision highp float;
-precision highp int;
-uniform mat4 modelViewMatrix;
-uniform mat4 projectionMatrix;
-uniform mat4 viewMatrix;
-uniform vec3 cameraPosition;
-in vec3 position;
-`;
-  const prefixFragment = `#version 300 es
-precision highp float;
-`;
+// The uniforms a body expects three to have declared. Extracted from the source instead of
+// listed by hand so a shader gains a uniform without the probe going stale, and deduplicated
+// because the ray pass carries the shared block twice.
+function declaredUniforms(...sources: string[]): string {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const source of sources) {
+    for (const line of source.split("\n")) {
+      // The precision qualifier is part of a sampler declaration, so the type is two words
+      // here: matching one word would silently drop `uniform highp sampler3D uVolume` and
+      // the probe would then blame the driver for an identifier it never declared.
+      const match = line.match(/^uniform\s+(?:(?:highp|mediump|lowp)\s+)?\w+\s+(\w+)\s*(?:\[[^\]]*\])?\s*;/);
+      if (!match || seen.has(match[1]!)) continue;
+      seen.add(match[1]!);
+      lines.push(line.trim());
+    }
+  }
+  return lines.join("\n");
+}
+
+// The driver's own answer about one program. Returns null when it compiles and links, and
+// the info log when it does not.
+function programError(
+  context: WebGL2RenderingContext,
+  vertex: string,
+  fragment: string,
+): string | null {
+  const shared =
+    "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n";
+  const builtIn = [
+    "uniform mat4 modelViewMatrix;",
+    "uniform mat4 projectionMatrix;",
+    "uniform mat4 viewMatrix;",
+    "uniform vec3 cameraPosition;",
+    "in vec3 position;",
+  ].join("\n");
   const stages: [number, string][] = [
-    [context.VERTEX_SHADER, prefixVertex + RAIN_VERTEX],
-    [context.FRAGMENT_SHADER, prefixFragment + RAIN_FRAGMENT],
+    [context.VERTEX_SHADER, `#version 300 es\n${shared}${builtIn}\n${vertex}`],
+    [context.FRAGMENT_SHADER, `#version 300 es\n${shared}${declaredUniforms(vertex, fragment)}\n${fragment}`],
   ];
   const program = context.createProgram();
-  if (!program) return false;
+  if (!program) return "no program object";
   const owned: WebGLShader[] = [];
-  let ok = true;
+  let message: string | null = null;
   for (const [type, source] of stages) {
     const shader = context.createShader(type);
     if (!shader) {
-      ok = false;
+      message = "no shader object";
       break;
     }
     owned.push(shader);
     context.shaderSource(shader, source);
     context.compileShader(shader);
     if (!context.getShaderParameter(shader, context.COMPILE_STATUS)) {
-      console.warn("Rain pass rejected by the driver:", context.getShaderInfoLog(shader));
-      ok = false;
+      message = context.getShaderInfoLog(shader) || "shader rejected with no info log";
       break;
     }
     context.attachShader(program, shader);
   }
-  if (ok) {
+  if (!message) {
     context.linkProgram(program);
-    ok = context.getProgramParameter(program, context.LINK_STATUS) === true;
-    if (!ok) console.warn("Rain pass failed to link:", context.getProgramInfoLog(program));
+    if (context.getProgramParameter(program, context.LINK_STATUS) !== true) {
+      message = context.getProgramInfoLog(program) || "program failed to link";
+    }
   }
   for (const shader of owned) context.deleteShader(shader);
   context.deleteProgram(program);
-  return ok;
+  return message;
+}
+
+const TRACER_PROGRAMS: [string, string, string][] = [
+  ["ray", FULLSCREEN_VERTEX, RAY_FRAGMENT],
+  ["gbuffer", FULLSCREEN_VERTEX, GBUF_FRAGMENT],
+  ["display", FULLSCREEN_VERTEX, DISPLAY_FRAGMENT],
+  ["post", FULLSCREEN_VERTEX, POST_FRAGMENT],
+  ["rain", RAIN_VERTEX, RAIN_FRAGMENT],
+];
+
+// Three logs a rejected shader and carries on with a broken program, so the first bad draw
+// is also the last clean frame and the canvas is left showing the page background. Compiling
+// every pass up front turns that into a named error instead of a white screen.
+function verifyTracerShaders(context: WebGL2RenderingContext): Map<string, string> {
+  const failures = new Map<string, string>();
+  for (const [name, vertex, fragment] of TRACER_PROGRAMS) {
+    const message = programError(context, vertex, fragment);
+    if (!message) continue;
+    console.error(`Ray tracer pass "${name}" rejected by the driver:\n${message}`);
+    failures.set(name, message.split("\n").find((line) => line.includes("ERROR")) ?? message);
+  }
+  return failures;
 }
 
 function disableRayTracing() {
@@ -247,10 +285,10 @@ class VoxelRayTracer {
   // a discontinuity that the denoiser would have to smear.
   private rainNow = 0;
   private windNow = 0;
-  // Set once, the first time rain would be drawn: the driver's answer about the two rain
-  // shaders, and whether the pass has already thrown. Either one turns the curtain off.
-  private rainChecked = false;
-  private rainBroken = false;
+  // Rain is decoration, so a pass the driver rejected or that threw once is dropped for the
+  // session instead of being allowed to take the traced frame down with it. The driver check
+  // happens with the other passes at startup, which sets this before the first frame.
+  rainBroken = false;
   private lastUniformTime = 0;
 
   private readonly traceUniforms = {
@@ -657,11 +695,6 @@ class VoxelRayTracer {
   // thousand streaks cost nothing next to the march, but a pass is not free either.
   private renderRain(gl: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera) {
     if (this.rainNow < 0.01 || this.rainBroken) return;
-    if (!this.rainChecked) {
-      this.rainChecked = true;
-      this.rainBroken = !rainShadersCompile(gl.getContext() as WebGL2RenderingContext);
-    }
-    if (this.rainBroken) return;
     // Under the surface the curtain is above the roof of the lake, not in front of the eye.
     if (camera.position.y < this.traceUniforms.uWaterY.value) return;
     const u = this.rainUniforms;
@@ -748,9 +781,23 @@ export function PathTracer() {
       disableRayTracing();
       return;
     }
+    const failures = verifyTracerShaders(context);
+    if (failures.has("rain")) tracer.rainBroken = true;
+    // Only ever added, and only when something is already broken: a rejected pass leaves the
+    // canvas painting nothing, so the reason has to be readable without opening devtools.
+    let badge: HTMLDivElement | null = null;
+    if (failures.size) {
+      badge = document.createElement("div");
+      badge.style.cssText =
+        "position:fixed;top:8px;left:8px;z-index:9999;max-width:60vw;padding:6px 8px;" +
+        "background:rgba(120,20,20,.92);color:#fff;font:12px/1.4 monospace;white-space:pre-wrap;";
+      badge.textContent = [...failures].map(([name, message]) => `${name}: ${message}`).join("\n");
+      (gl.domElement.parentElement ?? document.body).appendChild(badge);
+    }
     tracerRef.current = tracer;
     useGame.getState().setPathTracingStatus("active");
     return () => {
+      badge?.remove();
       tracerRef.current = null;
       tracer.dispose();
     };
