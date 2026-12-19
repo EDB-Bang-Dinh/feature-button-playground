@@ -550,7 +550,12 @@ vec3 deckSample(vec3 d, int layer, vec3 tint, float forward, float belly, out fl
   float tEnter = max((bottom - uCamPos.y) / d.y, 0.0);
   float tExit = min((bottom + thickness - uCamPos.y) / d.y, tEnter + 2600.0);
   if (tExit <= tEnter) return vec3(0.0);
-  float stepLen = (tExit - tEnter) / 3.0;
+  // Capped to the thickness of one march step. The reach is the length of the whole deck
+  // along a near-horizon ray, so three taps over it are four times fatter than the march's;
+  // the powder term below is not scale invariant and the bounce came out brighter than the
+  // sky it replaced (measured at 2 degrees elevation under rain: 1.33x, 1.10x capped, and
+  // identical above 15 degrees where the deck is nearer than the cap).
+  float stepLen = min((tExit - tEnter) / 3.0, (layer == 0 ? 1400.0 : 2600.0) / DECK_STEPS);
   vec3 scatter = vec3(0.0);
   float transmittance = 1.0;
   for (int i = 0; i < 3; i++) {

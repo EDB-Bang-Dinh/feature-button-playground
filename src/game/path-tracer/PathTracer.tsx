@@ -69,28 +69,10 @@ function rainSeeds(): Float32Array {
   return out;
 }
 
-// The uniforms a body expects three to have declared. Extracted from the source instead of
-// listed by hand so a shader gains a uniform without the probe going stale, and deduplicated
-// because the ray pass carries the shared block twice.
-function declaredUniforms(...sources: string[]): string {
-  const seen = new Set<string>();
-  const lines: string[] = [];
-  for (const source of sources) {
-    for (const line of source.split("\n")) {
-      // The precision qualifier is part of a sampler declaration, so the type is two words
-      // here: matching one word would silently drop `uniform highp sampler3D uVolume` and
-      // the probe would then blame the driver for an identifier it never declared.
-      const match = line.match(/^uniform\s+(?:(?:highp|mediump|lowp)\s+)?\w+\s+(\w+)\s*(?:\[[^\]]*\])?\s*;/);
-      if (!match || seen.has(match[1]!)) continue;
-      seen.add(match[1]!);
-      lines.push(line.trim());
-    }
-  }
-  return lines.join("\n");
-}
-
 // The driver's own answer about one program. Returns null when it compiles and links, and
-// the info log when it does not.
+// the info log when it does not. Only the built-ins three injects are added: every body
+// declares its own uniforms and its own precision, so anything more turns the probe into a
+// shader of its own that fails on `redefinition` and blames the pass for it.
 function programError(
   context: WebGL2RenderingContext,
   vertex: string,
@@ -107,7 +89,7 @@ function programError(
   ].join("\n");
   const stages: [number, string][] = [
     [context.VERTEX_SHADER, `#version 300 es\n${shared}${builtIn}\n${vertex}`],
-    [context.FRAGMENT_SHADER, `#version 300 es\n${shared}${declaredUniforms(vertex, fragment)}\n${fragment}`],
+    [context.FRAGMENT_SHADER, `#version 300 es\n${shared}${fragment}`],
   ];
   const program = context.createProgram();
   if (!program) return "no program object";
@@ -289,6 +271,10 @@ class VoxelRayTracer {
   // session instead of being allowed to take the traced frame down with it. The driver check
   // happens with the other passes at startup, which sets this before the first frame.
   rainBroken = false;
+  // Lets the frame probe below push a line into the startup badge; set by the component.
+  onDiagnostic: ((line: string) => void) | null = null;
+  private probeFrames = 0;
+  private probeDone = false;
   private lastUniformTime = 0;
 
   private readonly traceUniforms = {
@@ -522,6 +508,7 @@ class VoxelRayTracer {
     this.renderRayFrame(gl);
     this.present(gl, camera, settings);
     this.renderRain(gl, camera);
+    this.probeFrame(gl);
 
     const state = useGame.getState();
     if (state.pathTracingStatus !== "active") state.setPathTracingStatus("active");
@@ -723,6 +710,70 @@ class VoxelRayTracer {
     gl.autoClear = autoClear;
   }
 
+  // A canvas showing only the page background has several causes that look identical from the
+  // outside: nothing was painted (the clear colour is transparent, so the page shows through),
+  // the radiance is hot enough that the tonemapper saturates every pixel, the eye is under the
+  // water plane and every ray returns the same ambient colour, or the geometry is missing and
+  // every ray leaves through the sky. Three rows of pixels read back after the frame is drawn
+  // separate them, and the numbers go in the badge next to the shader report.
+  // The read forces a GPU sync, so this runs on a handful of early frames and then stops.
+  private probeFrame(gl: THREE.WebGLRenderer) {
+    if (this.probeDone) return;
+    const canvas = gl.domElement;
+    const target = this.target;
+    const width = canvas.width;
+    const height = canvas.height;
+    if (++this.probeFrames < 5 || !target || !width || !height) return;
+    const restore = gl.getRenderTarget();
+    const context = gl.getContext();
+    // Bottom-up rows: the ground band, the horizon, the sky.
+    const rows: [string, number][] = [["ground", 0.15], ["mid", 0.5], ["sky", 0.85]];
+    const painted = new Uint8Array(width * 4);
+    const radiance = new Float32Array(4);
+    const lines: string[] = [];
+    let flat = true;
+    for (const [name, at] of rows) {
+      const y = Math.min(height - 1, Math.floor(height * at));
+      context.readPixels(0, y, width, 1, context.RGBA, context.UNSIGNED_BYTE, painted);
+      let lo = 255;
+      let hi = 0;
+      let alpha = 255;
+      for (let i = 0; i < painted.length; i += 16) {
+        for (let c = 0; c < 3; c++) {
+          const v = painted[i + c]!;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        if (painted[i + 3]! < alpha) alpha = painted[i + 3]!;
+      }
+      if (lo < 248 || alpha < 250) flat = false;
+      const ry = Math.min(target.height - 1, y === 0 ? 0 : Math.round((y / height) * target.height));
+      gl.readRenderTargetPixels(target, target.width >> 1, ry, 1, 1, radiance);
+      lines.push(
+        `${name}(${lo}-${hi}a${alpha}) rt(${radiance[0]!.toFixed(2)},${radiance[1]!.toFixed(2)},${radiance[2]!.toFixed(2)})`,
+      );
+    }
+    gl.setRenderTarget(restore);
+    // Several frames, so a white screen that only settles after the day clock has moved is
+    // still caught; the first flat one ends the probe.
+    if (!flat) {
+      if (this.probeFrames > 60) this.probeDone = true;
+      return;
+    }
+    this.probeDone = true;
+    const t = this.traceUniforms;
+    const cam = t.uCamPos.value;
+    const report =
+      `flat white frame — ${lines.join(" ")} | ` +
+      `cam(${cam.x.toFixed(1)},${cam.y.toFixed(1)},${cam.z.toFixed(1)}) ` +
+      `waterY=${t.uWaterY.value.toFixed(1)} ` +
+      `day=${t.uDayFactor.value.toFixed(2)} window(${this.originX},${this.originZ})`;
+    console.error(`Ray tracer painted the whole canvas white.
+${report}
+rt(...) is the traced radiance before tonemapping; row(a-b) is the canvas range on that row and a is its alpha.`);
+    this.onDiagnostic?.(report);
+  }
+
   // Shared setup for the screen-space post pass: the sun position in screen
   // space drives god rays and the lens flare.
   private applyPostUniforms(
@@ -786,17 +837,22 @@ export function PathTracer() {
     // Only ever added, and only when something is already broken: a rejected pass leaves the
     // canvas painting nothing, so the reason has to be readable without opening devtools.
     let badge: HTMLDivElement | null = null;
-    if (failures.size) {
-      badge = document.createElement("div");
-      badge.style.cssText =
-        "position:fixed;top:8px;left:8px;z-index:9999;max-width:60vw;padding:6px 8px;" +
-        "background:rgba(120,20,20,.92);color:#fff;font:12px/1.4 monospace;white-space:pre-wrap;";
-      badge.textContent = [...failures].map(([name, message]) => `${name}: ${message}`).join("\n");
-      (gl.domElement.parentElement ?? document.body).appendChild(badge);
-    }
+    const report = (line: string) => {
+      if (!badge) {
+        badge = document.createElement("div");
+        badge.style.cssText =
+          "position:fixed;top:8px;left:8px;z-index:9999;max-width:60vw;padding:6px 8px;" +
+          "background:rgba(120,20,20,.92);color:#fff;font:12px/1.4 monospace;white-space:pre-wrap;";
+        (gl.domElement.parentElement ?? document.body).appendChild(badge);
+      }
+      badge.textContent = badge.textContent ? `${badge.textContent}\n${line}` : line;
+    };
+    for (const [name, message] of failures) report(`${name}: ${message}`);
+    tracer.onDiagnostic = report;
     tracerRef.current = tracer;
     useGame.getState().setPathTracingStatus("active");
     return () => {
+      tracer.onDiagnostic = null;
       badge?.remove();
       tracerRef.current = null;
       tracer.dispose();
