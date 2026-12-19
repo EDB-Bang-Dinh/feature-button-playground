@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { useGame, WEATHER_MODES, type Settings } from "../settings";
@@ -740,6 +740,9 @@ export function PathTracer() {
   const { gl, scene, camera } = useThree();
   const tracerRef = useRef<VoxelRayTracer | null>(null);
   const contextLostRef = useRef(false);
+  // Bumped when the browser hands a new context back, which rebuilds the tracer from scratch:
+  // the render targets and the uploaded volume belong to the dead one and cannot be reused.
+  const [contextRevision, setContextRevision] = useState(0);
 
   useEffect(() => {
     const context = gl.getContext();
@@ -790,16 +793,19 @@ export function PathTracer() {
     };
     contextLostRef.current = false;
     tracerRef.current = tracer;
+    const regain = () => setContextRevision((n) => n + 1);
     gl.domElement.addEventListener("webglcontextlost", lose);
+    gl.domElement.addEventListener("webglcontextrestored", regain);
     useGame.getState().setPathTracingStatus("active");
     return () => {
       gl.domElement.removeEventListener("webglcontextlost", lose);
+      gl.domElement.removeEventListener("webglcontextrestored", regain);
       tracer.onDiagnostic = null;
       badge?.remove();
       tracerRef.current = null;
       tracer.dispose();
     };
-  }, [gl, camera]);
+  }, [gl, camera, contextRevision]);
 
   useFrame(() => {
     const context = gl.getContext();
